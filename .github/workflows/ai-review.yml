@@ -41,7 +41,7 @@ jobs:
       REVIEW_TELEMETRY_USERNAME: ${{ secrets.REVIEW_TELEMETRY_USERNAME }}
       REVIEW_TELEMETRY_TOKEN: ${{ secrets.REVIEW_TELEMETRY_TOKEN }}
     steps:
-      - uses: opendatahub-io/code-review-skills@2741679148a1ca48f3e4651dbe8bf8c2c0d6b066 # main
+      - uses: opendatahub-io/code-review-skills@8d6fefd39f9aa3f7645975c4bde58ea2ed021f7b # main
         with:
           recommend_deep_review: 'true'
           # The label in the deep job's if: below.
@@ -77,7 +77,7 @@ jobs:
       REVIEW_TELEMETRY_USERNAME: ${{ secrets.REVIEW_TELEMETRY_USERNAME }}
       REVIEW_TELEMETRY_TOKEN: ${{ secrets.REVIEW_TELEMETRY_TOKEN }}
     steps:
-      - uses: opendatahub-io/code-review-skills@2741679148a1ca48f3e4651dbe8bf8c2c0d6b066 # main
+      - uses: opendatahub-io/code-review-skills@8d6fefd39f9aa3f7645975c4bde58ea2ed021f7b # main
         with:
           mode: deep
           mlflow_experiment_name: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
