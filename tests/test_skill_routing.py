@@ -34,6 +34,10 @@ class FakeSession:
     classifier_rc = 0
     main_rcs: list = []
     write_verdict = True
+    # None models a session whose OTEL collector failed to start, so the
+    # previous attempt's telemetry log is still in place; a truthy object
+    # models a running collector that recreated the log.
+    _otel_proc = None
 
     def __init__(self, work_dir, **kwargs):
         self.work_dir = work_dir
@@ -98,6 +102,7 @@ def _reset_fake_session():
     FakeSession.difficulty = "low"
     FakeSession.classifier_rc = 0
     FakeSession.main_rcs = []
+    FakeSession._otel_proc = None
     FakeSession.write_verdict = True
     with mock.patch("agentic_ci.skill._AgentSession", FakeSession):
         yield
@@ -214,6 +219,25 @@ class TestRunRoutedSkill:
         assert len(_classifier_runs()) == 1
         assert [run["model"] for run in _main_runs()] == ["claude-opus-4-6", "claude-opus-4-6"]
         assert result.route.tier == "high"
+
+    def test_transient_retry_reemits_route_event_with_collector(self, tmp_path):
+        # The retry's session recreated the telemetry log, so the event must
+        # be recorded again for the retry.
+        FakeSession.difficulty = "high"
+        FakeSession.main_rcs = [137, 0]
+        FakeSession._otel_proc = object()
+        result = _run(_config(), tmp_path)
+        assert result.rc == 0
+        assert len(_routed_events(tmp_path)) == 2
+
+    def test_transient_retry_keeps_single_route_event_without_collector(self, tmp_path):
+        # The retry's collector failed to start, so the first attempt's log
+        # (and its event) is still in place; re-recording would duplicate it.
+        FakeSession.difficulty = "high"
+        FakeSession.main_rcs = [137, 0]
+        result = _run(_config(), tmp_path)
+        assert result.rc == 0
+        assert len(_routed_events(tmp_path)) == 1
 
     def test_verdict_missing_rerun_reuses_decision(self, tmp_path):
         FakeSession.difficulty = "medium"

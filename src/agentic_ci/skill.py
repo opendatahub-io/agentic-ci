@@ -733,7 +733,10 @@ def run_routed_skill(
 
     The decision is made once per call and reused by every retry that
     :func:`run_skill` performs, so all attempts use the same model. A
-    ``skill.routed`` event is appended to the run's ``_run/claude-otel.jsonl``.
+    ``skill.routed`` event is appended to the run's ``_run/claude-otel.jsonl``
+    once per attempt: a retry starts a fresh :class:`_AgentSession`, whose
+    collector recreates that file, so an event recorded for an earlier
+    attempt would otherwise be lost.
 
     Args:
         classifier_max_turns: turn cap for the classifier where the CLI
@@ -781,7 +784,14 @@ def run_routed_skill(
                     prompt_builder=classifier_prompt_builder,
                 )
             state["decision"] = decision
-            _emit_route_event(session, config, ticket_key, decision)
+        # Emitted again when this attempt's collector recreated
+        # _run/claude-otel.jsonl, so the event from an earlier attempt is not
+        # lost with the old file. When the collector failed to start, the
+        # earlier attempt's log may still be in place and a second event
+        # would break the one-event-per-run expectation, so it is not
+        # re-recorded then.
+        if session._otel_proc is not None or not (session.run_dir / "claude-otel.jsonl").exists():
+            _emit_route_event(session, config, ticket_key, state["decision"])
         return state["decision"]
 
     runner = functools.partial(

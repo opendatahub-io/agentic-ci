@@ -41,6 +41,12 @@ Known failure patterns from this repo's history. Update this file when fixing bu
 - **Expected behavior**: `RouteDecision.source == "fallback"`, `tier is None`, and the `skill.routed` event in `_run/claude-otel.jsonl` records the fallback. The skill result itself is unaffected.
 - **Where to look**: `routing.py:classify()` / `load_route()`, `_run/classifier-output.txt`, `skill.py:run_routed_skill()`, `classifier_max_turns`
 
+### Routed run's telemetry is missing after a transient retry
+- **Symptom**: After a skill run that exited 137 (SIGKILL, for example the OpenCode agent OOM-killed) and was retried, `_run/claude-otel.jsonl` holds no `skill.routed` event and no root span with `agent.model`, even though the retried run succeeded (rc=0, verdict written). The e2e routed checks `routed_event`, `root_span_present` and `root_span_model` fail together.
+- **Likely cause**: Every attempt runs in its own `_AgentSession`, and `otel.py:start_collector()` unlinks `claude-otel.jsonl` at session start, so the log from the first attempt is discarded. Before the fix, the `skill.routed` event was emitted only for the first attempt and was lost with it.
+- **Expected behavior**: The `skill.routed` event is re-emitted for every attempt, so the surviving log always carries it plus the last attempt's synthetic root span.
+- **Where to look**: `skill.py:run_routed_skill()` (`_router`), `otel.py:start_collector()` / `inject_root_spans()`, `tests/test_routed_retry_telemetry.py`
+
 ### Agents run at low reasoning effort (shallow reviews, tiny reasoning token counts)
 - **Likely cause**: No effort reached the agent CLI, so the model default applied (Codex defaults to `low` on `gpt-5.6-sol`, RHAIFIRST-649). Fixed by passing the registry `default_effort` (`high`) on every run and `agents.default_subagent_reasoning_effort` for Codex sub-agents. Recurs if an env override sets `none` or a low value.
 - **Expected behavior**: Run start logs `Reasoning effort: high`; the synthetic root span carries `agent.reasoning_effort` (and `agent.subagent_reasoning_effort` for Codex); the agent environment has `AGENT_REASONING_EFFORT=high`; Codex `codex.conversation_starts` events report the effort.
