@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 from agentic_ci import log
 from agentic_ci.config import load_config
+from agentic_ci.fsutil import loggable, safe_parts, unlink_parts
 from agentic_ci.git import (
     GitControlSnapshot,
     discard_git_dir,
@@ -119,6 +120,41 @@ class Backend(ABC):
     def stop(self):
         """Tear down the sandbox environment."""
 
+    def clear_workdir_file(self, relpath: str) -> bool:
+        """Remove ``<workdir>/<relpath>`` from the execution environment.
+
+        Used before an agent decision that an agent-written file must
+        evidence, so a file left by an earlier run cannot be mistaken for
+        this one's. *relpath* is validated here once and the checked
+        components are handed to :meth:`_clear_workdir_parts`, so an
+        override cannot skip the validation and hand an absolute or
+        traversing path to its execution environment. Best effort: a
+        failure logs a warning with its cause instead of raising.
+
+        Returns whether the file is gone from the execution environment;
+        callers that cannot confirm that should distrust files the agent
+        did not freshly write.
+        """
+        parts = safe_parts(relpath)
+        if parts is None:
+            log.info(f"WARNING: {loggable(relpath)} could not be cleared: unsafe relative path")
+            return False
+        return self._clear_workdir_parts(parts)
+
+    def _clear_workdir_parts(self, parts: tuple[str, ...]) -> bool:
+        """Remove the validated *parts* below the workdir on the host.
+
+        The removal does not follow symlinks planted at directories inside
+        the workdir (see :func:`agentic_ci.fsutil.unlink_parts`). A backend
+        whose agent sees a separate copy of the workdir overrides this with
+        a removal in its execution environment too.
+        """
+        reason = unlink_parts(self.workdir, parts)
+        if reason is not None:
+            log.info(f"WARNING: {loggable('/'.join(parts))} could not be cleared: {reason}")
+            return False
+        return True
+
     @abstractmethod
     def run(
         self,
@@ -189,31 +225,35 @@ class Backend(ABC):
         finally:
             if out_fh is not None:
                 out_fh.close()
+            # The agent process must not outlive this method, including when
+            # the stream processor raised mid-stream: a leaked child keeps
+            # writing the workdir (and spending tokens) while the caller
+            # moves on, and a retried run would start a second one.
+            if stream_complete:
+                # Stream processor detected the run is done but the process is
+                # still alive.  Give it time to flush the OTEL batch exporter
+                # before terminating; without this the root span is often lost.
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
 
-        if stream_complete:
-            # Stream processor detected the run is done but the process is
-            # still alive.  Give it time to flush the OTEL batch exporter
-            # before terminating; without this the root span is often lost.
+            try:
+                proc.terminate()
+            except OSError:
+                pass
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                pass
+                # Process may exit between wait() timeout and kill(), raising
+                # ProcessLookupError -- catch it so cleanup can continue.
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                proc.wait()
+            stderr_thread.join(timeout=5)
 
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            # Process may exit between wait() timeout and kill(), raising
-            # ProcessLookupError -- catch it so cleanup can continue.
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            proc.wait()
-        stderr_thread.join(timeout=5)
         rc = proc.returncode
 
         if processor:

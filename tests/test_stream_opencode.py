@@ -21,6 +21,14 @@ class TestProcessLine:
         proc = OpenCodeStreamProcessor(color=False)
         assert proc.process_line("not json") is False
 
+    def test_non_object_json_line_is_skipped(self):
+        # A valid JSON line that is not an object must not crash the loop
+        # (a crash would leak the agent process).
+        proc = OpenCodeStreamProcessor()
+        assert proc.process_line("null") is False
+        assert proc.process_line('"a string"') is False
+        assert proc.process_line("42") is False
+
     def test_step_start(self):
         proc = OpenCodeStreamProcessor(color=False)
         line = _make_event("step_start", part={"type": "step-start"})

@@ -49,7 +49,10 @@ from agentic_ci.otel import (
     stop_collector,
 )
 from agentic_ci.routing import (
+    DEFAULT_CLASSIFIER_ATTEMPTS,
     DEFAULT_CLASSIFIER_MAX_TURNS,
+    ROUTE_FILENAME,
+    TRANSIENT_EXIT_CODES,
     ModelTier,
     RouteDecision,
     classify,
@@ -72,9 +75,6 @@ def _verdict_error_text(exc: Exception | None) -> str:
     if exc is None:
         return "Verdict could not be loaded (loader returned no verdict); see the CI job log"
     return f"Verdict could not be loaded ({type(exc).__name__}); see the CI job log"
-
-
-TRANSIENT_EXIT_CODES = frozenset({124, 137, 143})
 
 
 def _noop(**_kw):
@@ -708,6 +708,7 @@ def run_routed_skill(
     dry_run: bool = False,
     dry_run_verdict_path: Path | None = None,
     classifier_max_turns: int = DEFAULT_CLASSIFIER_MAX_TURNS,
+    classifier_max_attempts: int = DEFAULT_CLASSIFIER_ATTEMPTS,
     classifier_prompt_builder: Callable[[str], str] | None = None,
     force_tier: str | None = None,
     **extra_kwargs,
@@ -724,11 +725,15 @@ def run_routed_skill(
 
     The classifier runs inside the same sandbox as the skill (same container,
     credentials and network policy). Its raw stream is written to
-    ``_run/classifier-output.txt``. Any classifier failure (non-zero exit,
-    exception, missing or invalid route file) logs a warning and falls back to
-    the default model at the harness's effective default effort (env var or
-    registry ``default_effort``), which is exactly what :func:`run_skill`
-    would do. Only configuration errors raise, and they
+    ``_run/classifier-output.txt``. A route file with a valid rating counts
+    when the attempt that wrote it exited cleanly or was killed
+    transiently. An attempt that died transiently without leaving a valid
+    file is retried once by default (``classifier_max_attempts``). Any
+    other classifier failure (a clean non-zero exit, or a missing or
+    invalid route file) logs a warning and falls back to the default model
+    at the harness's effective default effort (env var or registry
+    ``default_effort``), which is exactly what :func:`run_skill` would
+    do. Only configuration errors raise, and they
     raise before any container starts.
 
     The decision is made once per call and reused by every retry that
@@ -741,6 +746,10 @@ def run_routed_skill(
     Args:
         classifier_max_turns: turn cap for the classifier where the CLI
             supports one (Claude Code ``--max-turns``).
+        classifier_max_attempts: attempts per classifier decision; an
+            attempt that died transiently is retried, a deterministic
+            failure falls back immediately (see
+            :func:`~agentic_ci.routing.classify`).
         classifier_prompt_builder: replaces the default classifier prompt;
             receives the skill prompt and returns the classifier prompt.
         force_tier: skip the classifier and pin this tier.
@@ -759,14 +768,31 @@ def run_routed_skill(
     tiers = resolve_model_tiers(harness, config.model_tiers)
     if force_tier is not None and force_tier not in tiers:
         raise ValueError(f"Unknown force_tier {force_tier!r}; expected one of {sorted(tiers)}")
+    if classifier_max_attempts < 1:
+        raise ValueError(
+            f"classifier_max_attempts must be at least 1, got {classifier_max_attempts}"
+        )
 
     state: dict[str, RouteDecision] = {}
 
     def _router(session, prompt):
-        if "decision" not in state:
+        first_attempt = "decision" not in state
+        if first_attempt:
             if force_tier is not None:
                 decision = forced_route(force_tier, tiers)
             else:
+                # A route file left in the execution environment by an
+                # earlier run must not be mistaken for this decision's
+                # rating: on OpenShell the sandbox's copy survives the
+                # host-side unlink classify() does and comes back with the
+                # post-run download. Between attempts of one decision the
+                # file is kept (it is this decision's evidence). When the
+                # copy could not be cleared, a route file counts only after
+                # a clean exit, as before the retry existed, and a killed
+                # attempt is not retried at all: without a verified-clean
+                # environment, a retry cannot tell this decision's file
+                # from a stale copy the download restored.
+                cleared = session.backend.clear_workdir_file(f"_run/{ROUTE_FILENAME}")
                 decision = classify(
                     # The classifier's evidence of completion is its route file,
                     # not the skill verdict. It changes no code, so the sandbox
@@ -782,15 +808,24 @@ def run_routed_skill(
                     classifier_args=session.harness.build_classifier_args(classifier_max_turns),
                     fallback=ModelTier(session.default_model, session.harness.resolve_efforts()[0]),
                     prompt_builder=classifier_prompt_builder,
+                    max_attempts=classifier_max_attempts if cleared else 1,
+                    trust_killed_attempts=cleared,
                 )
             state["decision"] = decision
-        # Emitted again when this attempt's collector recreated
-        # _run/claude-otel.jsonl, so the event from an earlier attempt is not
-        # lost with the old file. When the collector failed to start, the
-        # earlier attempt's log may still be in place and a second event
-        # would break the one-event-per-run expectation, so it is not
-        # re-recorded then.
-        if session._otel_proc is not None or not (session.run_dir / "claude-otel.jsonl").exists():
+        # The first attempt always records the event: append_event writes
+        # the JSONL directly and needs no collector, and a log left by an
+        # earlier run must not suppress it. A retry records it again only
+        # when this attempt's collector recreated _run/claude-otel.jsonl, so
+        # the event from an earlier attempt is not lost with the old file;
+        # when the collector failed to start, that log may still be in place
+        # and a second event would break the one-event-per-run expectation.
+        # os.path.exists swallows the permission errors an agent-broken _run
+        # produces; Path.exists() raises on them before Python 3.15.
+        if (
+            first_attempt
+            or session._otel_proc is not None
+            or not os.path.exists(session.run_dir / "claude-otel.jsonl")
+        ):
             _emit_route_event(session, config, ticket_key, state["decision"])
         return state["decision"]
 

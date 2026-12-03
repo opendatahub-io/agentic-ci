@@ -33,6 +33,9 @@ class KilledOnceBackend:
     def setup(self, otel_port=None):
         pass
 
+    def clear_workdir_file(self, relpath):
+        return True
+
     def run(
         self,
         prompt,

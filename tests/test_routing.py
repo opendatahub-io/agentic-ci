@@ -1,6 +1,7 @@
 """Tests for the pure routing module (no containers involved)."""
 
 import json
+from unittest import mock
 
 import pytest
 
@@ -125,6 +126,22 @@ class TestLoadRoute:
         with pytest.raises(RouteError, match="not in"):
             load_route(path)
 
+    def test_inaccessible_path_is_route_error(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            "agentic_ci.routing.Path.is_symlink",
+            mock.Mock(side_effect=PermissionError("denied")),
+        )
+        with pytest.raises(RouteError, match="not accessible"):
+            load_route(tmp_path / "route.json")
+
+    def test_pathological_nesting_is_route_error(self, tmp_path):
+        # json.loads raises RecursionError on deeply nested input; classify()
+        # must never raise on a bad route file.
+        route_path(tmp_path).parent.mkdir(parents=True)
+        route_path(tmp_path).write_text("[" * 20000)
+        with pytest.raises(RouteError, match="not JSON"):
+            load_route(route_path(tmp_path))
+
     def test_symlink_rejected(self, tmp_path):
         target = tmp_path / "real.json"
         target.write_text(json.dumps({"difficulty": "low"}))
@@ -158,14 +175,20 @@ class TestForcedRoute:
 
 
 class FakeRun:
-    """Records classifier invocations and optionally writes the route file."""
+    """Records classifier invocations and optionally writes the route file.
 
-    def __init__(self, work_dir, *, difficulty=None, rc=0, raise_exc=None, raw=None):
+    ``script`` is an optional list of per-call overrides (``rc``,
+    ``difficulty``, ``raw``, ``raise_exc``), consumed one per call; calls
+    past its end fall back to the fixed attributes.
+    """
+
+    def __init__(self, work_dir, *, difficulty=None, rc=0, raise_exc=None, raw=None, script=None):
         self.work_dir = work_dir
         self.difficulty = difficulty
         self.rc = rc
         self.raise_exc = raise_exc
         self.raw = raw
+        self.script = list(script) if script else None
         self.calls = []
 
     def __call__(self, prompt, *, model, effort=None, extra_args=None, output_file=None):
@@ -178,15 +201,33 @@ class FakeRun:
                 "output_file": output_file,
             }
         )
-        if self.raise_exc:
-            raise self.raise_exc
-        if self.raw is not None:
-            route_path(self.work_dir).write_text(self.raw)
-        elif self.difficulty is not None:
+        rc = self.rc
+        difficulty = self.difficulty
+        raw = self.raw
+        raise_exc = self.raise_exc
+        # A step can also model an attempt that dies before its tee opens
+        # (write=False).
+        write = True
+        if self.script:
+            step = self.script.pop(0)
+            rc = step.get("rc", rc)
+            difficulty = step.get("difficulty", difficulty)
+            raw = step.get("raw", raw)
+            raise_exc = step.get("raise_exc", raise_exc)
+            write = step.get("write", write)
+        if output_file is not None and write:
+            output_file.write_text(f"stream of call {len(self.calls)}\n")
+        # The route-file write happens before the raise, so a step can model
+        # an agent that wrote its route file and then died.
+        if raw is not None:
+            route_path(self.work_dir).write_text(raw)
+        elif difficulty is not None:
             route_path(self.work_dir).write_text(
-                json.dumps({"difficulty": self.difficulty, "reason": "because"})
+                json.dumps({"difficulty": difficulty, "reason": "because"})
             )
-        return self.rc
+        if raise_exc:
+            raise raise_exc
+        return rc
 
 
 def _classify(run, work_dir, **overrides):
@@ -241,7 +282,7 @@ class TestClassify:
         assert "not found" in decision.reason
 
     def test_nonzero_exit_falls_back(self, tmp_path):
-        run = FakeRun(tmp_path, difficulty="low", rc=137)
+        run = FakeRun(tmp_path, rc=137)  # killed before writing the route file
         decision = _classify(run, tmp_path)
         assert decision == RouteDecision(
             model="stub-default",
@@ -268,6 +309,156 @@ class TestClassify:
         run = FakeRun(tmp_path, rc=1)
         decision = _classify(run, tmp_path, fallback=ModelTier("big", "high"))
         assert (decision.model, decision.effort) == ("big", "high")
+
+    def test_transient_failure_is_retried(self, tmp_path):
+        # The killed first attempt leaves no route file, so it is retried.
+        run = FakeRun(
+            tmp_path,
+            difficulty="low",
+            script=[{"rc": 137, "difficulty": None}, {"rc": 0}],
+        )
+        decision = _classify(run, tmp_path)
+        assert decision.source == "classifier"
+        assert decision.tier == "low"
+        assert len(run.calls) == 2
+
+    def test_negative_signal_exit_is_transient(self, tmp_path):
+        # The local backend's Popen reports a killed agent as -9, not 137.
+        run = FakeRun(
+            tmp_path,
+            difficulty="low",
+            script=[{"rc": -9, "difficulty": None}, {"rc": 0}],
+        )
+        decision = _classify(run, tmp_path)
+        assert decision.source == "classifier"
+        assert len(run.calls) == 2
+
+    def test_stale_stream_from_earlier_decision_is_not_archived(self, tmp_path):
+        # An earlier decision left classifier-output.txt behind; an attempt
+        # that dies before its tee opens must not archive that stale stream
+        # as its own evidence.
+        run_dir = tmp_path / "_run"
+        run_dir.mkdir()
+        (run_dir / "classifier-output.txt").write_text("earlier decision\n")
+        run = FakeRun(
+            tmp_path,
+            script=[
+                {"rc": 0, "raise_exc": RuntimeError("backend hiccup"), "write": False},
+                {"rc": 0, "difficulty": "low"},
+            ],
+        )
+        decision = _classify(run, tmp_path)
+        assert decision.source == "classifier"
+        assert not (run_dir / "classifier-output.txt.attempt-1").exists()
+        assert (run_dir / "classifier-output.txt").read_text() == "stream of call 2\n"
+
+    def test_retry_preserves_failed_attempt_stream(self, tmp_path):
+        # The killed attempt's raw stream is the evidence for the kill; the
+        # retry's tee must not destroy it.
+        run = FakeRun(
+            tmp_path,
+            difficulty="low",
+            script=[{"rc": 137, "difficulty": None}, {"rc": 0}],
+        )
+        decision = _classify(run, tmp_path)
+        assert decision.source == "classifier"
+        run_dir = tmp_path / "_run"
+        assert (run_dir / "classifier-output.txt").read_text() == "stream of call 2\n"
+        assert (run_dir / "classifier-output.txt.attempt-1").read_text() == ("stream of call 1\n")
+
+    def test_killed_attempt_with_valid_route_file_is_used(self, tmp_path):
+        # The route file is per decision, not per attempt: an agent killed
+        # after writing a complete rating still produced the evidence (and
+        # on OpenShell the sandbox's copy survives a host-side unlink, so a
+        # per-attempt unlink could not be enforced across backends anyway).
+        run = FakeRun(tmp_path, difficulty="low", rc=137)
+        decision = _classify(run, tmp_path)
+        assert decision.source == "classifier"
+        assert decision.tier == "low"
+        assert len(run.calls) == 1
+
+    def test_deterministic_exit_is_not_retried(self, tmp_path):
+        run = FakeRun(tmp_path, rc=1)  # writes nothing
+        decision = _classify(run, tmp_path)
+        assert decision.source == "fallback"
+        assert len(run.calls) == 1
+
+    def test_clean_error_exit_with_route_file_is_not_trusted(self, tmp_path):
+        # A clean non-zero exit is the CLI reporting a failure it understood;
+        # its artifacts stay untrusted, as before the retry existed.
+        run = FakeRun(tmp_path, difficulty="low", rc=1)
+        decision = _classify(run, tmp_path)
+        assert decision.source == "fallback"
+        assert len(run.calls) == 1
+
+    def test_clean_exit_without_route_file_is_not_retried(self, tmp_path):
+        run = FakeRun(tmp_path)  # rc=0, writes nothing
+        decision = _classify(run, tmp_path)
+        assert decision.source == "fallback"
+        assert "not found" in decision.reason
+        assert len(run.calls) == 1
+
+    def test_failed_attempts_are_retried_until_max_attempts(self, tmp_path):
+        run = FakeRun(tmp_path, rc=137)
+        decision = _classify(run, tmp_path, max_attempts=3)
+        assert decision.source == "fallback"
+        assert "code 137" in decision.reason
+        assert len(run.calls) == 3
+
+    def test_written_route_file_ends_the_decision_without_retry(self, tmp_path):
+        # The first attempt writes a valid route file and then dies (the run
+        # raises). The rating is this decision's evidence, so it is used as
+        # is: no retry is spent re-asking a question that was already
+        # answered. Once a valid file exists, the decision is complete.
+        run = FakeRun(
+            tmp_path,
+            script=[
+                {"rc": 0, "difficulty": "low", "raise_exc": RuntimeError("backend hiccup")},
+                {"rc": 0, "difficulty": None},
+            ],
+        )
+        decision = _classify(run, tmp_path)
+        assert decision.source == "classifier"
+        assert decision.tier == "low"
+        assert len(run.calls) == 1
+
+    def test_unclearable_route_file_falls_back(self, tmp_path):
+        # classify never raises on classifier failure, not even when the
+        # stale route file cannot be removed: a symlink planted at _run
+        # must not be followed, so the file counts as unclearable.
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "route.json").write_text('{"difficulty": "low"}')
+        (tmp_path / "_run").symlink_to(outside)
+        run = FakeRun(tmp_path, difficulty="low")
+        decision = _classify(run, tmp_path)
+        assert decision.source == "fallback"
+        assert "could not be cleared" in decision.reason
+        assert run.calls == []
+        assert (outside / "route.json").read_text() == '{"difficulty": "low"}'
+
+    def test_untrusted_killed_attempts_ignore_route_file(self, tmp_path):
+        # trust_killed_attempts=False restores the pre-retry behavior for
+        # callers that could not clear the execution environment's copy.
+        run = FakeRun(
+            tmp_path,
+            difficulty="low",
+            script=[{"rc": 137}, {"rc": 0, "difficulty": None}],
+        )
+        decision = _classify(run, tmp_path, trust_killed_attempts=False)
+        assert decision.source == "fallback"
+        assert len(run.calls) == 2
+
+    def test_single_attempt_config(self, tmp_path):
+        run = FakeRun(tmp_path, rc=137)
+        decision = _classify(run, tmp_path, max_attempts=1)
+        assert decision.source == "fallback"
+        assert len(run.calls) == 1
+
+    def test_invalid_max_attempts_raises(self, tmp_path):
+        run = FakeRun(tmp_path)
+        with pytest.raises(ValueError, match="max_attempts"):
+            _classify(run, tmp_path, max_attempts=0)
 
 
 def test_route_decision_to_dict():

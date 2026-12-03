@@ -30,8 +30,12 @@ class FakeSession:
     """
 
     instances: list = []
+    cleared_files: list = []
+    clear_ok = True
     difficulty = "low"
     classifier_rc = 0
+    classifier_rcs: list = []
+    classifier_difficulties: list = []
     main_rcs: list = []
     write_verdict = True
     # None models a session whose OTEL collector failed to start, so the
@@ -44,6 +48,8 @@ class FakeSession:
         self.kwargs = kwargs
         self.run_dir = work_dir / "_run"
         self.harness = create_harness(kwargs.get("harness_name", "claude-code"))
+        # The router clears the route file through the session's backend.
+        self.backend = self
         self.default_model = "default-model"
         self.trace_id = TRACE_ID
         self.span_id = SPAN_ID
@@ -58,6 +64,10 @@ class FakeSession:
         self.entered += 1
         self.run_dir.mkdir(parents=True, exist_ok=True)
         return self
+
+    def clear_workdir_file(self, relpath):
+        FakeSession.cleared_files.append(relpath)
+        return FakeSession.clear_ok
 
     def __exit__(self, *exc):
         self.exited += 1
@@ -86,10 +96,15 @@ class FakeSession:
         self.completion_files.append(completion_file)
         self.validates.append(validate)
         if "TASK TO RATE" in prompt:
-            if FakeSession.difficulty is not None:
+            difficulty = FakeSession.difficulty
+            if FakeSession.classifier_difficulties:
+                difficulty = FakeSession.classifier_difficulties.pop(0)
+            if difficulty is not None:
                 route_path(self.work_dir).write_text(
-                    json.dumps({"difficulty": FakeSession.difficulty, "reason": "r"})
+                    json.dumps({"difficulty": difficulty, "reason": "r"})
                 )
+            if FakeSession.classifier_rcs:
+                return FakeSession.classifier_rcs.pop(0)
             return FakeSession.classifier_rc
         if FakeSession.write_verdict:
             (self.work_dir / "verdict.json").write_text('{"verdict": "committed"}')
@@ -99,8 +114,12 @@ class FakeSession:
 @pytest.fixture(autouse=True)
 def _reset_fake_session():
     FakeSession.instances = []
+    FakeSession.cleared_files = []
+    FakeSession.clear_ok = True
     FakeSession.difficulty = "low"
     FakeSession.classifier_rc = 0
+    FakeSession.classifier_rcs = []
+    FakeSession.classifier_difficulties = []
     FakeSession.main_rcs = []
     FakeSession._otel_proc = None
     FakeSession.write_verdict = True
@@ -239,6 +258,26 @@ class TestRunRoutedSkill:
         assert result.rc == 0
         assert len(_routed_events(tmp_path)) == 1
 
+    def test_classifier_transient_failure_is_retried(self, tmp_path):
+        FakeSession.classifier_rcs = [137, 0]
+        FakeSession.classifier_difficulties = [None, "low"]
+        result = _run(_config(), tmp_path)
+        assert result.rc == 0
+        assert result.route.source == "classifier"
+        assert len(_classifier_runs()) == 2
+
+    def test_classifier_max_attempts_is_plumbed_to_classify(self, tmp_path):
+        FakeSession.classifier_rcs = [137, 0]
+        FakeSession.classifier_difficulties = [None, "low"]
+        result = _run(_config(), tmp_path, classifier_max_attempts=1)
+        assert result.route.source == "fallback"
+        assert len(_classifier_runs()) == 1
+
+    def test_invalid_classifier_max_attempts_raises_before_session(self, tmp_path):
+        with pytest.raises(ValueError, match="classifier_max_attempts"):
+            _run(_config(), tmp_path, classifier_max_attempts=0)
+        assert FakeSession.instances == []
+
     def test_verdict_missing_rerun_reuses_decision(self, tmp_path):
         FakeSession.difficulty = "medium"
         FakeSession.write_verdict = False
@@ -248,9 +287,46 @@ class TestRunRoutedSkill:
         assert len(_main_runs()) == 2
         assert all(run["model"] == "claude-sonnet-4-5" for run in _main_runs())
 
+    def test_route_file_cleared_in_execution_env_before_classifier(self, tmp_path):
+        # On OpenShell the sandbox keeps a copy from an earlier run that the
+        # host-side unlink in classify() cannot reach.
+        _run(_config(), tmp_path)
+        assert FakeSession.cleared_files == ["_run/route.json"]
+
+    def test_uncleared_env_distrusts_killed_attempts(self, tmp_path):
+        # When the execution environment's copy could not be cleared, a
+        # route file counts only after a clean exit, as before the retry.
+        FakeSession.clear_ok = False
+        FakeSession.difficulty = "low"
+        FakeSession.classifier_rc = 137
+        result = _run(_config(), tmp_path)
+        assert result.route.source == "fallback"
+
+    def test_uncleared_env_does_not_retry_killed_attempts(self, tmp_path):
+        # Without a verified-clean environment, a retry cannot tell this
+        # decision's route file from a stale copy the download restored,
+        # so a killed attempt falls back instead of retrying.
+        FakeSession.clear_ok = False
+        FakeSession.difficulty = "low"
+        FakeSession.classifier_rcs = [137, 0]
+        result = _run(_config(), tmp_path)
+        assert result.route.source == "fallback"
+        assert len(_classifier_runs()) == 1
+
+    def test_first_event_recorded_despite_leftover_log(self, tmp_path):
+        # A log left by an earlier run must not suppress the first
+        # skill.routed event when this session's collector failed to start.
+        run_dir = tmp_path / "_run"
+        run_dir.mkdir()
+        (run_dir / "claude-otel.jsonl").write_text("")
+        result = _run(_config(), tmp_path)
+        assert result.rc == 0
+        assert len(_routed_events(tmp_path)) == 1
+
     def test_force_tier_skips_classifier(self, tmp_path):
         result = _run(_config(), tmp_path, force_tier="high")
         assert _classifier_runs() == []
+        assert FakeSession.cleared_files == []
         assert _main_runs()[0]["model"] == "claude-opus-4-6"
         assert result.route.source == "forced"
 

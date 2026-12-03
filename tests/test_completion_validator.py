@@ -11,6 +11,8 @@ import json
 import subprocess
 from unittest import mock
 
+import pytest
+
 from agentic_ci.backend import Backend
 from agentic_ci.skill import SkillConfig, run_skill
 
@@ -371,3 +373,30 @@ class TestRunSkillVerdictWiring:
         )
 
         assert "verdict_path" not in received_kwargs
+
+
+class RaisingStreamProcessor:
+    """A stream processor that crashes mid-stream, like a parser bug."""
+
+    def process_line(self, line):
+        raise RuntimeError("boom: unexpected line")
+
+    def flush_errors(self):
+        pass
+
+
+class RaisingHarness(FakeHarness):
+    def create_stream_processor(self, pid=0):
+        return RaisingStreamProcessor()
+
+
+class TestChildCleanupOnParserError:
+    """A crash in the stream processor must not leak the agent process."""
+
+    def test_child_terminated_when_processor_raises(self):
+        backend = ConcreteBackend(harness=RaisingHarness())
+        proc = _make_proc([json.dumps({"type": "user"}) + "\n"], returncode=-9)
+        with pytest.raises(RuntimeError, match="boom"):
+            backend._process_stream(proc, streaming=True)
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called()
