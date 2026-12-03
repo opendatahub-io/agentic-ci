@@ -44,8 +44,8 @@ ARG GLAB_SHA256=b17f858b8d700f1607f8ec02fe092a455da6a8dd18dac3eb6ccb09db1befd4bf
 ARG GITLEAKS_VERSION=8.30.1
 ARG GITLEAKS_SHA256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
 
-ARG VALE_VERSION=3.28.1
-ARG VALE_SHA256=068954ad869ebec24b8dec6ebcd1cbb1fd5f5a83e966a35baedfae8b2cdc093a
+ARG VALE_VERSION=3.29.0
+ARG VALE_SHA256=00356ae1bacd1160aa415664f3ed0d34ce9ef5319c61d31123a97366ea1a2f64
 
 # Workaround for a UBI9 AppStream repo skew (breaking builds since
 # 2026-11-11): the repo ships netavark-3:1.17.2-3.el9, which requires
