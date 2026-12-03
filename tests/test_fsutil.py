@@ -104,7 +104,9 @@ class TestUnlinkUnder:
         run_dir.mkdir()
         (run_dir / "classifier-output.txt").write_text("stream")
         assert (
-            rename_sibling(tmp_path, "_run/classifier-output.txt", "classifier-output.txt.attempt-1")
+            rename_sibling(
+                tmp_path, "_run/classifier-output.txt", "classifier-output.txt.attempt-1"
+            )
             is None
         )
         assert (run_dir / "classifier-output.txt.attempt-1").read_text() == "stream"

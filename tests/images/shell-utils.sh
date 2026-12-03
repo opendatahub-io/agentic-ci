@@ -56,3 +56,20 @@ agentic_python() {
 urlencode() {
     python3 -c "import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$1"
 }
+
+# Print the tail of a routed-skill driver log when the driver failed.
+# The e2e scripts redirect the driver's stdout and stderr to a log inside a
+# temp directory that their cleanup trap removes, so the non-ROUTED_ evidence
+# (routing fallback warnings, OTEL collector failures, tracebacks) has to
+# reach the CI log here or the failure cause is lost.
+# Usage: dump_routed_log_on_failure "$RC" "$ROUTED_LOG"
+dump_routed_log_on_failure() {
+    local rc="$1" log_file="$2"
+    if [[ "$rc" -ne 0 ]]; then
+        print_warning "Routed skill driver failed; warnings and tail of its log:"
+        # The routing fallback and collector-failure warnings land mid-log,
+        # before the agent stream, so a plain tail usually misses them.
+        grep -iE "warn|error|traceback|fallback" "$log_file" | tail -n 25 || true
+        tail -n 10 "$log_file" || true
+    fi
+}

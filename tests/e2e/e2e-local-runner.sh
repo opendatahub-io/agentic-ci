@@ -272,6 +272,7 @@ for ROUTED_CASE in classifier forced fallback; do
     assert_contains "routed ($ROUTED_CASE): verdict loaded" "$OUTPUT" "verdict_file=ok"
     assert_contains "routed ($ROUTED_CASE): skill.routed event recorded" "$OUTPUT" "routed_event=ok"
     grep "ROUTED_" "$TMPDIR_E2E/routed-$ROUTED_CASE-out.txt" || true
+    dump_routed_log_on_failure "$RC" "$TMPDIR_E2E/routed-$ROUTED_CASE-out.txt"
 done
 
 if command -v codex >/dev/null 2>&1 && _has_codex_creds; then
@@ -291,6 +292,7 @@ if command -v codex >/dev/null 2>&1 && _has_codex_creds; then
     assert_contains "routed (codex): classifier decided" "$OUTPUT" "source=classifier"
     assert_contains "routed (codex): reasoning effort flag accepted" "$OUTPUT" "rc_zero=ok"
     grep "ROUTED_" "$TMPDIR_E2E/routed-codex-out.txt" || true
+    dump_routed_log_on_failure "$RC" "$TMPDIR_E2E/routed-codex-out.txt"
 else
     print_warning "Skipping Codex routed test (codex CLI or credentials unavailable)"
 fi
