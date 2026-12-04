@@ -13,7 +13,7 @@
 # x86_64 only.
 
 ARG CODEX_BASE_IMAGE=quay.io/aipcc/base-images/agentic/codex:0.166.0@sha256:5650241d869dbe3587ad4298df392567bfd3ad7a34048df5b4839c75667a35d4
-FROM registry.access.redhat.com/hi/nodejs:26-builder@sha256:fb4855e08a2bc20c28a70f76756951fb996e906e6f32b0ab539d6f4936ae19e6 AS builder
+FROM registry.access.redhat.com/hi/nodejs:26-builder@sha256:1c8197c6b7a3b9257636032f711624baac724e6a393f3ed3c0d24b495c1062ed AS builder
 
 # Setup shim (images/runner/shared/agentic-ci-sandbox-setup.c), compiled
 # statically on the same pinned builder. Only the binary reaches the final
