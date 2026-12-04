@@ -13,8 +13,11 @@ artifacts routing is expected to leave behind:
   model (harnesses with OTEL support only)
 
 It prints one ``ROUTED_RESULT`` line and one ``ROUTED_CHECK`` line per
-check, then exits non-zero when the run failed or any check failed. Shell
-scripts grep those lines.
+check, then exits non-zero when the run failed or any check failed. On a
+failed check it also prints ``ROUTED_DIAG`` lines (the routing fallback
+reason, the classifier's route file, the OTEL log state), because the e2e
+scripts delete their temp directory and every other copy of that evidence.
+Shell scripts grep those lines.
 
 Usage::
 
@@ -206,6 +209,47 @@ def main() -> int:
 
     for name, ok in checks.items():
         print(f"ROUTED_CHECK {name}={'ok' if ok else 'fail'}", flush=True)
+
+    if not all(checks.values()):
+        # The e2e scripts delete their temp dir, so the failure cause (the
+        # fallback reason, the classifier's route file, the OTEL log state)
+        # must reach the CI log here or it is lost.
+        reason = " ".join((route.reason if route else "").split())[:200]
+        print(
+            f"ROUTED_DIAG route_source={route.source if route else None} reason={reason or 'none'}",
+            flush=True,
+        )
+        route_file = route_path(work_dir)
+        # load_route() rejects symlinks as unsafe; do not follow one here
+        # either, at the file or at a parent directory (_run), or the
+        # diagnostic would print a file the agent pointed at outside the
+        # workdir instead of one it wrote.
+        try:
+            resolves_inside = route_file.resolve().is_relative_to(work_dir.resolve())
+        except (OSError, RuntimeError):
+            # RuntimeError: a symlink loop, which Python before 3.13 raises
+            # instead of resolving it.
+            resolves_inside = False
+        if route_file.is_symlink() or not resolves_inside:
+            print("ROUTED_DIAG route_json=unsafe (symlink)", flush=True)
+        elif route_file.is_file():
+            # A misbehaving agent is exactly what the diagnostics are for, so
+            # an unreadable route file must not crash the driver here.
+            try:
+                content = " ".join(route_file.read_text(encoding="utf-8").split())[:200]
+            except (OSError, ValueError):
+                content = "unreadable"
+            print(f"ROUTED_DIAG route_json={content}", flush=True)
+        else:
+            print("ROUTED_DIAG route_json=absent", flush=True)
+        otel_log = run_dir / "claude-otel.jsonl"
+        if otel_log.is_file():
+            print(
+                f"ROUTED_DIAG otel_log={otel_log.stat().st_size} bytes, {len(spans)} spans",
+                flush=True,
+            )
+        else:
+            print("ROUTED_DIAG otel_log=absent", flush=True)
 
     return 0 if all(checks.values()) else 1
 

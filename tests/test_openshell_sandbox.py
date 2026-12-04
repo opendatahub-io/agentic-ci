@@ -2902,7 +2902,7 @@ class TestValidationAfterTheAgent:
             "discard_paths",
             "download",
         ]
-        assert steps.stop_leftover_processes.call_args == mock.call(MAIN, "discard")
+        assert steps.stop_leftover_processes.call_args == mock.call(MAIN, "download")
         assert backend.validation_records == ()
 
     def test_a_classifier_run_writes_no_validation_record(self, tmp_path):
@@ -3117,7 +3117,8 @@ class TestValidationAfterTheAgent:
         profile = SandboxProfile(skips=(sandbox_profile_module.Skip("podman", "no nesting"),))
         backend = self._backend(tmp_path, profile=profile)
         _, steps = self._run(backend)
-        steps.stop_leftover_processes.assert_not_called()
+        # No phase switch ran, so the leftover kill before the download did.
+        steps.stop_leftover_processes.assert_called_once_with(MAIN, "download")
         steps.wipe_files.assert_not_called()
         steps.discard_paths.assert_not_called()
         steps.restore_discarded.assert_not_called()
@@ -3132,6 +3133,8 @@ class TestValidationAfterTheAgent:
         )
         backend.run_dir = tmp_path / "work" / "_run"
         _, steps = self._run(backend)
+        # No recorded main process, so the leftover kill cannot identify
+        # what to spare and is skipped (logged, not fatal).
         assert [c[0] for c in steps.mock_calls] == ["process_stream", "otel_flush", "download"]
         assert not (tmp_path / "work" / "_run").exists()
 
@@ -3187,3 +3190,49 @@ class TestProfileEnvInTheEnvScript:
         out = capsys.readouterr().out
         assert "2 profile env variable(s) not exported to the agent" in out
         assert "CALLER_SETTING, TRACEPARENT" in out
+
+
+class TestClearWorkdirFile:
+    """The OpenShell override also removes the file from the sandbox copy."""
+
+    def test_clears_host_and_sandbox_copies(self, tmp_path):
+        run_dir = tmp_path / "_run"
+        run_dir.mkdir()
+        (run_dir / "route.json").write_text("{}")
+        backend = openshell_backend.OpenShellBackend(workdir=str(tmp_path), harness=CodexHarness())
+        with mock.patch.object(sandbox, "exec_python") as exec_python:
+            exec_python.return_value = mock.Mock(returncode=0, stdout="CLEARED\n")
+            assert backend.clear_workdir_file("_run/route.json") is True
+        assert not (run_dir / "route.json").exists()
+        label, script, args = exec_python.call_args.args
+        assert label == "clear workdir file"
+        assert args == [backend._sandbox_workdir(), "_run/route.json"]
+        assert "os.unlink" in script
+
+    def test_unsafe_relpath_never_reaches_the_sandbox_command(self, tmp_path):
+        backend = openshell_backend.OpenShellBackend(workdir=str(tmp_path), harness=CodexHarness())
+        with mock.patch.object(sandbox, "exec_python") as exec_python:
+            assert backend.clear_workdir_file("../route.json") is False
+            assert backend.clear_workdir_file("/etc/passwd") is False
+        exec_python.assert_not_called()
+
+    def test_sandbox_failure_warns_and_keeps_host_removal(self, tmp_path):
+        run_dir = tmp_path / "_run"
+        run_dir.mkdir()
+        (run_dir / "route.json").write_text("{}")
+        backend = openshell_backend.OpenShellBackend(workdir=str(tmp_path), harness=CodexHarness())
+        with mock.patch.object(sandbox, "exec_python", side_effect=RuntimeError("sandbox gone")):
+            assert backend.clear_workdir_file("_run/route.json") is False
+        assert not (run_dir / "route.json").exists()
+
+    def test_missing_parent_in_sandbox_counts_as_cleared(self, tmp_path):
+        # A sandbox workdir without _run: nothing can exist below it, so
+        # the file is gone and the retry feature stays enabled.
+        backend = openshell_backend.OpenShellBackend(workdir=str(tmp_path), harness=CodexHarness())
+        with mock.patch.object(sandbox, "exec_python") as exec_python:
+            exec_python.return_value = mock.Mock(returncode=0, stdout="CLEARED\n")
+            assert backend.clear_workdir_file("_run/route.json") is True
+        assert exec_python.call_args.args[2] == [
+            backend._sandbox_workdir(),
+            "_run/route.json",
+        ]

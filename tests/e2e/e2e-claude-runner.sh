@@ -170,6 +170,7 @@ assert_contains "routed: classifier decided" "$OUTPUT" "source=classifier"
 assert_contains "routed: verdict loaded" "$OUTPUT" "verdict_file=ok"
 assert_contains "routed: root span carries routed model" "$OUTPUT" "root_span_model=ok"
 grep "ROUTED_" "$ROUTED_LOG" || true
+dump_routed_log_on_failure "$RC" "$ROUTED_LOG"
 
 agentic-ci stop --harness claude-code 2>/dev/null || true
 

@@ -14,9 +14,11 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from agentic_ci import log
 from agentic_ci.config import load_config
+from agentic_ci.fsutil import loggable, safe_parts, unlink_parts
 from agentic_ci.git import (
     GitControlSnapshot,
     discard_git_dir,
@@ -119,6 +121,41 @@ class Backend(ABC):
     def stop(self):
         """Tear down the sandbox environment."""
 
+    def clear_workdir_file(self, relpath: str) -> bool:
+        """Remove ``<workdir>/<relpath>`` from the execution environment.
+
+        Used before an agent decision that an agent-written file must
+        evidence, so a file left by an earlier run cannot be mistaken for
+        this one's. *relpath* is validated here once and the checked
+        components are handed to :meth:`_clear_workdir_parts`, so an
+        override cannot skip the validation and hand an absolute or
+        traversing path to its execution environment. Best effort: a
+        failure logs a warning with its cause instead of raising.
+
+        Returns whether the file is gone from the execution environment;
+        callers that cannot confirm that should distrust files the agent
+        did not freshly write.
+        """
+        parts = safe_parts(relpath)
+        if parts is None:
+            log.info(f"WARNING: {loggable(relpath)} could not be cleared: unsafe relative path")
+            return False
+        return self._clear_workdir_parts(parts)
+
+    def _clear_workdir_parts(self, parts: tuple[str, ...]) -> bool:
+        """Remove the validated *parts* below the workdir on the host.
+
+        The removal does not follow symlinks planted at directories inside
+        the workdir (see :func:`agentic_ci.fsutil.unlink_parts`). A backend
+        whose agent sees a separate copy of the workdir overrides this with
+        a removal in its execution environment too.
+        """
+        reason = unlink_parts(self.workdir, parts)
+        if reason is not None:
+            log.info(f"WARNING: {loggable('/'.join(parts))} could not be cleared: {reason}")
+            return False
+        return True
+
     @abstractmethod
     def run(
         self,
@@ -163,11 +200,15 @@ class Backend(ABC):
         stream_complete = False
 
         out_fh = None
-        if self.output_file is not None:
-            self.output_file.parent.mkdir(parents=True, exist_ok=True)
-            out_fh = open(self.output_file, "w", encoding="utf-8")
-
         try:
+            # The output log is opened inside the cleanup scope: a failure
+            # here must still terminate and reap the agent, or a retried run
+            # would start a second one. The agent can write the workdir, so
+            # the log is opened without following symlinks (see
+            # _open_output_log); when its path cannot be opened safely the
+            # run continues without the tee rather than crash.
+            if self.output_file is not None:
+                out_fh = self._open_output_log()
             processor = None
             if streaming:
                 processor = self.harness.create_stream_processor(pid=proc.pid)
@@ -188,32 +229,41 @@ class Backend(ABC):
                     sys.stdout.buffer.flush()
         finally:
             if out_fh is not None:
-                out_fh.close()
+                # A failed close (a full disk flushing its buffer, say) must
+                # not skip the child cleanup below.
+                try:
+                    out_fh.close()
+                except OSError as exc:
+                    log.info(f"WARNING: agent output log could not be closed: {exc}")
+            # The agent process must not outlive this method, including when
+            # the stream processor raised mid-stream: a leaked child keeps
+            # writing the workdir (and spending tokens) while the caller
+            # moves on, and a retried run would start a second one.
+            if stream_complete:
+                # Stream processor detected the run is done but the process is
+                # still alive.  Give it time to flush the OTEL batch exporter
+                # before terminating; without this the root span is often lost.
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
 
-        if stream_complete:
-            # Stream processor detected the run is done but the process is
-            # still alive.  Give it time to flush the OTEL batch exporter
-            # before terminating; without this the root span is often lost.
+            try:
+                proc.terminate()
+            except OSError:
+                pass
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                pass
+                # Process may exit between wait() timeout and kill(), raising
+                # ProcessLookupError -- catch it so cleanup can continue.
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                proc.wait()
+            stderr_thread.join(timeout=5)
 
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            # Process may exit between wait() timeout and kill(), raising
-            # ProcessLookupError -- catch it so cleanup can continue.
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            proc.wait()
-        stderr_thread.join(timeout=5)
         rc = proc.returncode
 
         if processor:
@@ -227,6 +277,53 @@ class Backend(ABC):
                 sys.stderr.buffer.flush()
 
         return rc, stream_complete
+
+    def _open_output_log(self):
+        """Open the agent output log for writing, or return ``None``.
+
+        The agent can write the workdir, so nothing at or above the log
+        path (within the workdir) may be followed as a symlink: a planted
+        link must not turn this tee into a write outside the workdir. The
+        parent directory is opened with ``O_NOFOLLOW`` and the log is
+        created as a fresh regular file that is renamed over whatever the
+        agent left at the path; rename does not follow a symlink at the
+        destination and is atomic, so a live agent cannot re-plant one
+        between the check and the open.
+
+        Best effort, like the run records: when the path cannot be opened
+        safely (a symlinked parent directory, an unwritable directory), a
+        warning is logged and ``None`` is returned, so an agent-environment
+        artifact never aborts the run.
+        """
+        output_path = Path(self.output_file)
+        try:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            parent_fd = os.open(output_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as exc:
+            log.info(f"WARNING: agent output log not written (path not safely openable): {exc}")
+            return None
+        try:
+            # O_EXCL keeps a leftover temporary from an earlier crashed run
+            # from being reused; the random suffix makes collisions moot.
+            tmp_name = f".{output_path.name}.new.{os.getpid()}.{uuid4().hex[:8]}"
+            fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=parent_fd,
+            )
+            try:
+                os.rename(tmp_name, output_path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            except OSError:
+                os.close(fd)
+                os.unlink(tmp_name, dir_fd=parent_fd)
+                raise
+        except OSError as exc:
+            log.info(f"WARNING: agent output log not written: {exc}")
+            return None
+        finally:
+            os.close(parent_fd)
+        return os.fdopen(fd, "w", encoding="utf-8")
 
     def _resolve_exit_code(self, rc, stream_complete):
         """Apply verdict-based exit code override.

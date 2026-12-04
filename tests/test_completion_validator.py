@@ -11,6 +11,8 @@ import json
 import subprocess
 from unittest import mock
 
+import pytest
+
 from agentic_ci.backend import Backend
 from agentic_ci.skill import SkillConfig, run_skill
 
@@ -371,3 +373,109 @@ class TestRunSkillVerdictWiring:
         )
 
         assert "verdict_path" not in received_kwargs
+
+
+class RaisingStreamProcessor:
+    """A stream processor that crashes mid-stream, like a parser bug."""
+
+    def process_line(self, line):
+        raise RuntimeError("boom: unexpected line")
+
+    def flush_errors(self):
+        pass
+
+
+class RaisingHarness(FakeHarness):
+    def create_stream_processor(self, pid=0):
+        return RaisingStreamProcessor()
+
+
+class TestChildCleanupOnParserError:
+    """A crash in the stream processor must not leak the agent process."""
+
+    def test_child_terminated_when_processor_raises(self):
+        backend = ConcreteBackend(harness=RaisingHarness())
+        proc = _make_proc([json.dumps({"type": "user"}) + "\n"], returncode=-9)
+        with pytest.raises(RuntimeError, match="boom"):
+            backend._process_stream(proc, streaming=True)
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called()
+
+
+class TestOutputLogSafety:
+    """The output tee must not follow symlinks or crash on a bad path."""
+
+    def test_output_log_symlink_is_replaced_not_followed(self, tmp_path):
+        target = tmp_path / "target.txt"
+        target.write_text("do not truncate")
+        link = tmp_path / "agent-output.txt"
+        link.symlink_to(target)
+        backend = ConcreteBackend(harness=FakeHarness())
+        backend.output_file = link
+        proc = _make_proc([FULL_RUN_MSG + "\n"], returncode=-9)
+        rc, stream_complete = backend._process_stream(proc, streaming=True)
+        assert stream_complete is True
+        # The stale link was replaced by a fresh regular file, and the
+        # stream went into it, not into the link's target.
+        assert not link.is_symlink()
+        assert link.read_text() == FULL_RUN_MSG + "\n"
+        assert target.read_text() == "do not truncate"
+
+    def test_output_log_parent_symlink_is_not_followed(self, tmp_path):
+        # A symlink planted at the log's parent directory must not turn the
+        # tee into a write through it: the run continues without the log.
+        real_dir = tmp_path / "real"
+        real_dir.mkdir()
+        target = real_dir / "target.txt"
+        target.write_text("do not truncate")
+        run_dir = tmp_path / "work"
+        run_dir.mkdir()
+        (run_dir / "_run").symlink_to(real_dir)
+        backend = ConcreteBackend(harness=FakeHarness())
+        backend.output_file = run_dir / "_run" / "agent-output.txt"
+        proc = _make_proc([FULL_RUN_MSG + "\n"], returncode=-9)
+        rc, stream_complete = backend._process_stream(proc, streaming=True)
+        assert stream_complete is True
+        assert target.read_text() == "do not truncate"
+        assert not (real_dir / "agent-output.txt").exists()
+
+    def test_unopenable_log_degrades_gracefully(self, tmp_path):
+        # The parent of the log path is a regular file: the run continues
+        # without the tee instead of crashing or leaking the child.
+        blocker = tmp_path / "blocker"
+        blocker.write_text("in the way")
+        backend = ConcreteBackend(harness=FakeHarness())
+        backend.output_file = blocker / "agent-output.txt"
+        proc = _make_proc([FULL_RUN_MSG + "\n"], returncode=-9)
+        rc, stream_complete = backend._process_stream(proc, streaming=True)
+        assert stream_complete is True
+        proc.terminate.assert_called_once()
+
+    def test_directory_at_output_log_degrades_gracefully(self, tmp_path):
+        # An agent-created directory at the log path: the run continues
+        # without the tee, the child is reaped, and no temporary file is
+        # left next to it.
+        blocker = tmp_path / "agent-output.txt"
+        blocker.mkdir()
+        (blocker / "keep").write_text("x")
+        backend = ConcreteBackend(harness=FakeHarness())
+        backend.output_file = blocker
+        proc = _make_proc([FULL_RUN_MSG + "\n"], returncode=-9)
+        rc, stream_complete = backend._process_stream(proc, streaming=True)
+        assert stream_complete is True
+        proc.terminate.assert_called_once()
+        assert (blocker / "keep").read_text() == "x"
+        assert list(tmp_path.glob(".*new.*")) == []
+
+    def test_log_close_failure_still_reaps_child(self, tmp_path):
+        # A close that raises (a full disk flushing its buffer) must not
+        # skip the child cleanup.
+        backend = ConcreteBackend(harness=FakeHarness())
+        backend.output_file = tmp_path / "out.jsonl"
+        proc = _make_proc([FULL_RUN_MSG + "\n"], returncode=-9)
+        failing_fh = mock.MagicMock()
+        failing_fh.close = mock.Mock(side_effect=OSError("no space left"))
+        with mock.patch("agentic_ci.backend.os.fdopen", return_value=failing_fh):
+            rc, stream_complete = backend._process_stream(proc, streaming=True)
+        assert stream_complete is True
+        proc.terminate.assert_called_once()

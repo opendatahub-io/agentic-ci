@@ -600,14 +600,22 @@ Behavior:
   credentials and network policy) and may read files to gauge scope. Its raw
   stream goes to `_run/classifier-output.txt`. `classifier_max_turns` caps it
   where the CLI supports a turn limit (Claude Code `--max-turns`).
-- Any classifier failure (non-zero exit, missing or invalid `route.json`)
-  logs a warning and falls back to the default model at the resolved default
-  effort, which is exactly what `run_skill()` would do. `RouteDecision.source`
-  is then `fallback`.
+- The route file is per decision: a valid `route.json` written by an
+  attempt that exited cleanly or was killed transiently counts (a killed
+  agent can leave a complete rating behind). An attempt that died
+  transiently without leaving a valid file is retried once by default
+  (`classifier_max_attempts`). When the file's copy in the execution
+  environment could not be cleared before the decision, a route file
+  counts only after a clean exit, as before the retry existed. Any other failure (a clean non-zero
+  exit, a missing or invalid `route.json` after a clean exit, or every
+  attempt failing) logs a warning and falls back to the default model at
+  the resolved default effort, which is exactly what `run_skill()` would
+  do. `RouteDecision.source` is then `fallback`.
 - The decision is made once per call; retries inside `run_skill()` reuse it.
 - `force_tier="high"` skips the classifier and pins a tier.
 - A `skill.routed` event (tier, model, effort, source) is appended to the
-  run's `_run/claude-otel.jsonl`. OTEL cost totals include the classifier.
+  run's `_run/claude-otel.jsonl` once per attempt, because each retry
+  recreates that file. OTEL cost totals include the classifier.
 - `config.container_runner` must be unset; custom runners have no model surface.
 - A tier with `effort=None` runs at the harness default effort (`--effort`, the effort env var, or the registry `default_effort`, which is `high`), the same as an unrouted run.
 - OpenCode variant names depend on the model: Claude 4.6 ids accept `low`, `medium`, `high`, `max`; `claude-sonnet-4-5` accepts only `high` and `max`.

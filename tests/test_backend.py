@@ -1453,3 +1453,42 @@ class TestToolchainsOnOtherBackends:
             "podman", harness=harness, workdir=str(tmp_path), sandbox_profile=profile
         )
         assert not hasattr(backend, "_provision_toolchains")
+
+
+class TestClearWorkdirFile:
+    """The default (shared-workdir) implementation of clear_workdir_file()."""
+
+    def test_removes_host_file(self, tmp_path):
+        (tmp_path / "sub").mkdir()
+        target = tmp_path / "sub" / "route.json"
+        target.write_text("{}")
+        backend = LocalBackend(workdir=str(tmp_path), harness=ClaudeCodeHarness())
+        assert backend.clear_workdir_file("sub/route.json") is True
+        assert not target.exists()
+
+    def test_missing_file_is_fine(self, tmp_path):
+        backend = LocalBackend(workdir=str(tmp_path), harness=ClaudeCodeHarness())
+        assert backend.clear_workdir_file("sub/route.json") is True
+
+    def test_symlinked_parent_is_not_followed_and_reports(self, tmp_path, capsys):
+        # A symlink planted at _run must not redirect the deletion outside
+        # the workdir; the clear reports failure with its cause so callers
+        # can distrust it.
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "route.json").write_text("keep me")
+        backend = LocalBackend(workdir=str(tmp_path), harness=ClaudeCodeHarness())
+        (tmp_path / "_run").symlink_to(outside)
+        assert backend.clear_workdir_file("_run/route.json") is False
+        assert "could not be cleared: NotADirectoryError" in capsys.readouterr().out
+        assert (outside / "route.json").read_text() == "keep me"
+
+    def test_unsafe_relpath_rejected(self, tmp_path):
+        backend = LocalBackend(workdir=str(tmp_path), harness=ClaudeCodeHarness())
+        assert backend.clear_workdir_file("../route.json") is False
+        assert backend.clear_workdir_file("/etc/passwd") is False
+        assert backend.clear_workdir_file("route\x00.json") is False
+
+    def test_unencodable_name_returns_false_without_raising(self, tmp_path):
+        backend = LocalBackend(workdir=str(tmp_path), harness=ClaudeCodeHarness())
+        assert backend.clear_workdir_file("\ud800.json") is False

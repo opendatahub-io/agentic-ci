@@ -170,6 +170,7 @@ assert_contains "routed: classifier decided" "$OUTPUT" "source=classifier"
 assert_contains "routed: verdict loaded" "$OUTPUT" "verdict_file=ok"
 assert_contains "routed: root span carries routed model" "$OUTPUT" "root_span_model=ok"
 grep "ROUTED_" "$ROUTED_LOG" || true
+dump_routed_log_on_failure "$RC" "$ROUTED_LOG"
 # The classifier runs on the default model, the skill on the routed tier.
 assert_codex_model_known "routed" "$WORKDIR"
 

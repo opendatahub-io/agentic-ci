@@ -19,6 +19,7 @@ from agentic_ci.backend import Backend
 from agentic_ci.backends.openshell import environment, gateway, provider, sandbox, steps
 from agentic_ci.backends.openshell.policy import phase_endpoints
 from agentic_ci.backends.openshell.provision import OpenShellInstaller
+from agentic_ci.fsutil import loggable, unlink_parts
 from agentic_ci.harness import AGENT_EFFORT_ENV_VAR
 from agentic_ci.redact import secret_values
 from agentic_ci.sandbox_profile import profile_hash
@@ -165,6 +166,42 @@ def _saved_setup_records(identity: dict | None) -> tuple[steps.StepRecord, ...]:
     parsed = (steps.StepRecord.from_dict(record) for record in records)
     return tuple(record for record in parsed if record is not None)
 
+
+# Removes a workdir-relative path in the sandbox without a shell: exec_cmd
+# runs a login shell that sources the agent-writable profile and resolves
+# commands through the agent-writable PATH, so a planted profile could make
+# an rm "succeed" without removing anything (see sandbox.py's own note on
+# forged exec output). The script unlinks relative to a descriptor and
+# prints CLEARED only when the path is gone.
+_CLEAR_FILE_SCRIPT = """
+import os
+import sys
+
+base, rel = sys.argv[1], sys.argv[2]
+parts = [part for part in rel.split("/") if part and part != "."]
+o_path = getattr(os, "O_PATH", os.O_RDONLY)
+try:
+    if ".." in parts:
+        raise OSError("traversal")
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, o_path | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        try:
+            os.unlink(parts[-1], dir_fd=fd)
+        except FileNotFoundError:
+            pass
+    finally:
+        os.close(fd)
+    print("CLEARED")
+except FileNotFoundError:
+    # A missing parent means nothing can exist below it: the file is gone.
+    print("CLEARED")
+except OSError:
+    print("UNCLEARABLE")
+"""
 
 # Run records the host writes into the run directory. run() writes them again
 # after the workdir download, which brings the sandbox's copy of _run back.
@@ -856,17 +893,17 @@ class OpenShellBackend(Backend):
         self.validation_records = tuple(records)
         return bool(profile.validate)
 
-    def _stop_leftovers_before_discard(self) -> None:
-        """Kill the processes the agent left before the discard, when no phase switch did.
+    def _stop_leftovers_before_download(self) -> None:
+        """Kill the processes the agent left, when no phase switch did.
 
-        Only for a profile with discard paths. Best effort: a failure is
-        logged and the discard still runs.
+        Without a phase switch (a classifier run skips validation), a
+        process the killed agent left running survives its exec and shares
+        the workdir with the next run: whatever it writes would come back
+        with the download. Best effort: a failure is logged and the
+        download still runs.
         """
-        profile = self.sandbox_profile
-        if profile is None or not profile.discard_before_download:
-            return
         try:
-            sandbox.stop_leftover_processes(self._sandbox_main_process(), "discard")
+            sandbox.stop_leftover_processes(self._sandbox_main_process(), "download")
         except RuntimeError as exc:
             log.detail("leftover processes error", str(exc))
             log.info("WARNING: the processes left in the sandbox could not all be stopped")
@@ -1075,6 +1112,40 @@ class OpenShellBackend(Backend):
             gateway.stop()
             log.section("Gateway stopped")
 
+    def _clear_workdir_parts(self, parts: tuple[str, ...]) -> bool:
+        """Also remove the file from the sandbox's copy of the workdir.
+
+        The agent's writes live in the sandbox and come back with the
+        post-run download, so a host-side unlink alone would leave the
+        sandbox's file to be restored. A reused sandbox keeps files from
+        earlier runs even when the workdir is uploaded again, so the
+        sandbox-side removal happens before the agent decision that the
+        file evidences, not at upload time. The base hands over
+        already-validated components, so the sandbox command cannot be
+        given an absolute or traversing path. Best effort, like the base,
+        but the return value tells the router whether the sandbox copy is
+        really gone, so a failed removal can distrust the file instead of
+        trusting a stale rating.
+        """
+        host_reason = unlink_parts(self.workdir, parts)
+        if host_reason is not None:
+            log.info(f"WARNING: {loggable('/'.join(parts))} could not be cleared: {host_reason}")
+        try:
+            result = sandbox.exec_python(
+                "clear workdir file",
+                _CLEAR_FILE_SCRIPT,
+                [self._sandbox_workdir(), "/".join(parts)],
+            )
+        except Exception as exc:
+            log.info(
+                f"WARNING: {loggable('/'.join(parts))} could not be cleared in the sandbox: {exc}"
+            )
+            return False
+        if result.returncode != 0 or "CLEARED" not in (result.stdout or "").split():
+            log.info(f"WARNING: {loggable('/'.join(parts))} could not be cleared in the sandbox")
+            return False
+        return host_reason is None
+
     def run(
         self,
         prompt,
@@ -1151,8 +1222,8 @@ class OpenShellBackend(Backend):
                 switched = self._run_validation()
             if not switched:
                 # No phase switch killed the agent's leftovers; one could
-                # otherwise recreate a discarded path before the download.
-                self._stop_leftovers_before_discard()
+                # otherwise keep writing the workdir the download delivers.
+                self._stop_leftovers_before_download()
             self._discard_before_download()
 
             log.section("Downloading workdir")

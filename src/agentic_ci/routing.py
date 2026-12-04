@@ -10,19 +10,21 @@ This module is pure: it knows nothing about backends or containers. The
 caller supplies a :class:`RunCallable` that performs one agent invocation,
 which keeps :func:`classify` testable without a sandbox.
 
-Every classifier failure falls back to the caller-supplied default tier, so
-routing can never make a run worse than an unrouted one.
+Every classifier failure falls back to the caller-supplied default tier (one
+retry by default), so routing can never make a run worse than an unrouted one.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import signal
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
+from agentic_ci.fsutil import rename_sibling, unlink_under
 from agentic_ci.models import ModelTier
 
 if TYPE_CHECKING:
@@ -30,6 +32,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CLASSIFIER_OUTPUT_FILENAME",
+    "DEFAULT_CLASSIFIER_ATTEMPTS",
     "DEFAULT_CLASSIFIER_MAX_TURNS",
     "ModelTier",
     "ROUTE_FILENAME",
@@ -37,6 +40,7 @@ __all__ = [
     "RouteError",
     "RunCallable",
     "TIER_NAMES",
+    "TRANSIENT_EXIT_CODES",
     "build_classifier_prompt",
     "classify",
     "forced_route",
@@ -52,6 +56,14 @@ TIER_NAMES: tuple[str, ...] = ("low", "medium", "high")
 
 DEFAULT_CLASSIFIER_MAX_TURNS = 10
 """Default turn cap for the classifier run (only enforced where the CLI supports it)."""
+
+DEFAULT_CLASSIFIER_ATTEMPTS = 2
+"""Attempts per classifier decision; a transiently killed run is retried once."""
+
+TRANSIENT_EXIT_CODES = frozenset({124, 137, 143, -signal.SIGKILL, -signal.SIGTERM})
+"""Exit codes worth retrying: timeout (124) and the signals SIGKILL and
+SIGTERM, both as a shell reports them (137, 143) and as a directly exec'd
+process reports them to ``Popen.returncode`` (-9, -15, the local backend)."""
 
 ROUTE_FILENAME = "route.json"
 """File the classifier writes under ``<work_dir>/_run/``."""
@@ -175,16 +187,24 @@ def load_route(path: Path) -> tuple[str, str]:
     """Read the classifier's route file and return ``(difficulty, reason)``.
 
     Raises :class:`RouteError` when the file is missing, is a symlink, is not
-    a JSON object, or names a difficulty outside :data:`TIER_NAMES`.
+    a JSON object, or names a difficulty outside :data:`TIER_NAMES`. An
+    unreadable path (a permission error, say) is also a :class:`RouteError`,
+    so a bad classifier output can never make :func:`classify` raise.
     """
     path = Path(path)
-    if path.is_symlink():
+    try:
+        is_symlink = path.is_symlink()
+        is_file = path.is_file()
+    except OSError as exc:
+        raise RouteError(f"route file not accessible: {exc}") from exc
+    if is_symlink:
         raise RouteError(f"route file is a symlink: {path}")
-    if not path.is_file():
+    if not is_file:
         raise RouteError(f"route file not found: {path}")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
+        # RecursionError: a pathologically nested file also fails to decode.
         raise RouteError(f"route file unreadable or not JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise RouteError("route file must contain a JSON object")
@@ -222,67 +242,140 @@ def classify(
     classifier_args: list[str],
     fallback: ModelTier,
     prompt_builder: Callable[[str], str] | None = None,
+    max_attempts: int = DEFAULT_CLASSIFIER_ATTEMPTS,
+    trust_killed_attempts: bool = True,
 ) -> RouteDecision:
     """Run the classifier and map its rating to a :class:`RouteDecision`.
 
     *run* performs one agent invocation. The classifier prompt is built by
     *prompt_builder* (default :func:`build_classifier_prompt`) from
-    *task_prompt*. Any failure (exception, non-zero exit, missing or invalid
-    route file) logs a warning and returns a ``"fallback"`` decision using
-    *fallback*; this function never raises on classifier failure.
+    *task_prompt*. The route file is per decision, not per attempt: a valid
+    file written by an attempt that exited cleanly or was killed
+    transiently (a signal or timeout exit, or a raised run) is accepted,
+    because a killed agent can leave a complete rating behind and on the
+    OpenShell backend the sandbox's copy survives a host-side unlink. A
+    clean non-zero exit keeps its artifacts untrusted. An attempt that died
+    transiently without leaving a valid file is retried until
+    *max_attempts* attempts were made. A deterministic failure (a clean
+    non-zero exit, or a route file missing or invalid after a clean exit)
+    falls back immediately, so a cleanly failing classifier never doubles
+    the routing cost. With ``trust_killed_attempts=False`` a route file
+    counts only after a clean exit (the pre-retry behavior), for callers
+    that could not clear an earlier run's copy of it from the execution
+    environment. When every attempt fails, a warning is logged and a
+    ``"fallback"`` decision using *fallback* is returned; this function
+    never raises on classifier failure.
     """
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
     work_dir = Path(work_dir)
     run_dir = work_dir / "_run"
     run_dir.mkdir(parents=True, exist_ok=True)
     route_file = route_path(work_dir)
-    if route_file.is_symlink() or route_file.exists():
-        route_file.unlink()
 
     prompt = (prompt_builder or build_classifier_prompt)(task_prompt)
     output_file = run_dir / CLASSIFIER_OUTPUT_FILENAME
 
     failure: str | None = None
-    try:
-        rc = run(
-            prompt,
-            model=classifier_model,
-            effort=classifier_effort,
-            extra_args=list(classifier_args) or None,
-            output_file=output_file,
-        )
-    except Exception as exc:
-        failure = f"classifier raised: {exc}"
-    else:
-        if rc != 0:
-            failure = f"classifier exited with code {rc}"
+    attempts_made = 0
+    for attempt in range(1, max_attempts + 1):
+        attempts_made = attempt
+        failure = None
+        retryable = False
+        trust_route_file = True
 
-    if failure is None:
+        # A file from a previous decision must never be mistaken for this
+        # one's rating. Files written by this decision's own attempts are
+        # kept, unless the caller could not clear the execution
+        # environment's copy (trust_killed_attempts=False): then every
+        # attempt starts clean, as before the retry existed. The removal
+        # does not follow symlinks planted at directories inside the
+        # workdir (the agent can write it), and an unclearable file falls
+        # back rather than raise: classify never raises on classifier
+        # failure.
+        if attempt == 1 or not trust_killed_attempts:
+            reason = unlink_under(work_dir, f"_run/{ROUTE_FILENAME}")
+            if reason is not None:
+                failure = f"route file could not be cleared: {reason}"
+                break
+            if attempt == 1:
+                # A stale classifier stream from an earlier decision must
+                # not be archived as this decision's attempt evidence; the
+                # first attempt's tee recreates the file.
+                unlink_under(work_dir, f"_run/{CLASSIFIER_OUTPUT_FILENAME}")
+
         try:
-            difficulty, reason = load_route(route_file)
-        except RouteError as exc:
-            failure = str(exc)
+            rc = run(
+                prompt,
+                model=classifier_model,
+                effort=classifier_effort,
+                extra_args=list(classifier_args) or None,
+                output_file=output_file,
+            )
+        except Exception as exc:
+            failure = f"classifier raised: {exc}"
+            retryable = True
+            trust_route_file = trust_killed_attempts
         else:
-            chosen = tiers[difficulty]
-            log.info(
-                "Routed to tier %s (model=%s, effort=%s): %s",
-                difficulty,
-                chosen.model,
-                chosen.effort,
-                reason,
-            )
-            return RouteDecision(
-                model=chosen.model,
-                effort=chosen.effort,
-                tier=difficulty,
-                source="classifier",
-                reason=reason,
-            )
+            if rc != 0:
+                failure = f"classifier exited with code {rc}"
+                retryable = rc in TRANSIENT_EXIT_CODES
+                # A clean non-zero exit is the CLI reporting a failure it
+                # understood; its artifacts stay untrusted, as before.
+                trust_route_file = retryable and trust_killed_attempts
 
-    log.warning("Model routing fell back to %s: %s", fallback.model, failure)
+        if trust_route_file:
+            try:
+                difficulty, reason = load_route(route_file)
+            except RouteError as exc:
+                if failure is None:
+                    failure = str(exc)
+            else:
+                chosen = tiers[difficulty]
+                log.info(
+                    "Routed to tier %s (model=%s, effort=%s): %s",
+                    difficulty,
+                    chosen.model,
+                    chosen.effort,
+                    reason,
+                )
+                return RouteDecision(
+                    model=chosen.model,
+                    effort=chosen.effort,
+                    tier=difficulty,
+                    source="classifier",
+                    reason=reason,
+                )
+
+        if not retryable or attempt >= max_attempts:
+            break
+        # Keep the failed attempt's raw stream under an attempt-specific
+        # name: it is the evidence for the transient kill, and the next
+        # attempt's tee replaces the canonical file. The rename follows no
+        # symlinks (rename_sibling), so an agent-planted _run cannot move
+        # it outside the workdir.
+        rename_sibling(
+            work_dir,
+            f"_run/{CLASSIFIER_OUTPUT_FILENAME}",
+            f"{CLASSIFIER_OUTPUT_FILENAME}.attempt-{attempt}",
+        )
+        log.warning(
+            "Classifier attempt %d/%d failed (%s), retrying",
+            attempt,
+            max_attempts,
+            failure,
+        )
+
+    log.warning(
+        "Model routing fell back to %s after %d attempt(s): %s",
+        fallback.model,
+        attempts_made,
+        failure,
+    )
     return RouteDecision(
         model=fallback.model,
         effort=fallback.effort,
         tier=None,
         source="fallback",
-        reason=failure[:_REASON_MAX_LENGTH],
+        reason=failure[:_REASON_MAX_LENGTH] if failure else "classifier failed",
     )

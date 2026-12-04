@@ -483,6 +483,11 @@ class OpenCodeStreamProcessor:
             msg = json.loads(line)
         except (json.JSONDecodeError, ValueError):
             return False
+        # A valid JSON line that is not an object (``null``, a bare string)
+        # carries no event; skipping it must not crash the stream loop and
+        # leak the agent process.
+        if not isinstance(msg, dict):
+            return False
 
         msg_type = msg.get("type")
         part = msg.get("part", {})

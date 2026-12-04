@@ -739,7 +739,34 @@ else
     assert_contains "routed (openshell): OTEL log survived download" "$OUTPUT" "routed_event=ok"
     assert_contains "routed (openshell): verdict downloaded" "$OUTPUT" "verdict_file=ok"
     grep "ROUTED_" "$ROUTED_LOG" || true
+    dump_routed_log_on_failure "$RC" "$ROUTED_LOG"
     dump_gateway_log
+
+    # A second decision on the same workdir must not reuse the first one's
+    # route.json: it is uploaded to the fresh sandbox and would come back
+    # with the download after a classifier that wrote nothing, so the
+    # router has to clear it in the execution environment. The noop
+    # classifier never writes route.json, so a stale rating would surface
+    # as source=classifier instead of the expected fallback.
+    # Drop the first decision's verdict and output log so the second
+    # run's checks test this run's agent, not the stale files the upload
+    # would return.
+    rm -f "$WORKDIR/verdict.json" "$WORKDIR/agent-output.txt"
+    print_step "Running routed skill (openshell, claude-code, stale route)..."
+    ROUTED_LOG="$TMPDIR_E2E/routed-claude-stale.log"
+    RC=0
+    "$(agentic_python)" "$SCRIPT_DIR/routed_skill_driver.py" \
+        --backend openshell --harness claude-code \
+        --image "$CLAUDE_SANDBOX" --workdir "$WORKDIR" \
+        --classifier-noop --expect-source fallback \
+        > "$ROUTED_LOG" 2>&1 || RC=$?
+
+    OUTPUT="$(cat "$ROUTED_LOG")"
+    assert_ok "routed (openshell, stale route): driver exited successfully" test "$RC" -eq 0
+    assert_contains "routed (openshell, stale route): fell back" "$OUTPUT" "source=fallback"
+    assert_contains "routed (openshell, stale route): no route file" "$OUTPUT" "route_file_absent=ok"
+    grep "ROUTED_" "$ROUTED_LOG" || true
+    dump_routed_log_on_failure "$RC" "$ROUTED_LOG"
 
     agentic-ci stop --backend openshell --harness claude-code 2>/dev/null || true
 
@@ -762,6 +789,7 @@ else
         assert_contains "routed (openshell codex): classifier decided" "$OUTPUT" "source=classifier"
         assert_contains "routed (openshell codex): verdict downloaded" "$OUTPUT" "verdict_file=ok"
         grep "ROUTED_" "$ROUTED_LOG" || true
+        dump_routed_log_on_failure "$RC" "$ROUTED_LOG"
         # The classifier runs on the default model, the skill on the routed tier.
         assert_codex_model_known "routed (openshell codex)" "$WORKDIR"
         dump_gateway_log
