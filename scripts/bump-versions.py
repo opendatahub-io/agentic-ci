@@ -299,11 +299,26 @@ def _quay_latest_openshell():
     raise RuntimeError("no openshell tag is published for all of: " + ", ".join(OPENSHELL_IMAGES))
 
 
+# Interim: the v0.1.11+ gateway launches openshell-driver-podman as a
+# subprocess, and the rhaiv gateway images do not ship it, so the CI image
+# fetches the driver from the upstream release matching the gateway version
+# (the upstream part of the rhaiv tag, before the first "-"). Drop this and
+# the OPENSHELL_DRIVER_SHA256 handling together with the Containerfile block
+# when the gateway image ships the driver (RHAI-139243).
+_OPENSHELL_DRIVER_URL = (
+    "https://github.com/NVIDIA/OpenShell/releases/download/"
+    "{version}/openshell-driver-podman-x86_64-unknown-linux-gnu.tar.gz"
+)
+
+
 def bump_openshell(check_only):
     tag = _quay_latest_openshell()
-    result = {"tool": "openshell", "version": tag}
+    url = _OPENSHELL_DRIVER_URL.format(version=tag.split("-")[0])
+    sha = _sha256_of_url(url)
+    result = {"tool": "openshell", "version": tag, "sha256": sha}
     if not check_only and OPENSHELL_CI_CF.exists():
         _update_arg(OPENSHELL_CI_CF, "OPENSHELL_IMAGE_TAG", tag)
+        _update_arg(OPENSHELL_CI_CF, "OPENSHELL_DRIVER_SHA256", sha)
     return result
 
 

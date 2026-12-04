@@ -189,18 +189,46 @@ class TestQuayLatestOpenshellAcrossRepos:
 class TestBumpOpenshell:
     def test_updates_image_tag_arg(self, bump_versions, tmp_path):
         cf = tmp_path / "Containerfile.openshell"
-        cf.write_text("ARG OPENSHELL_IMAGE_TAG=v0.0.90-rhaiv.0\n")
+        cf.write_text(
+            "ARG OPENSHELL_IMAGE_TAG=v0.0.90-rhaiv.0\nARG OPENSHELL_DRIVER_SHA256=oldsha\n"
+        )
 
         with (
             mock.patch.object(
                 bump_versions, "_quay_latest_openshell", return_value="v0.0.101-rhaiv.0"
             ),
+            mock.patch.object(bump_versions, "_sha256_of_url", return_value="newsha"),
             mock.patch.object(bump_versions, "OPENSHELL_CI_CF", cf),
         ):
             result = bump_versions.bump_openshell(check_only=False)
 
-        assert result == {"tool": "openshell", "version": "v0.0.101-rhaiv.0"}
-        assert "ARG OPENSHELL_IMAGE_TAG=v0.0.101-rhaiv.0" in cf.read_text()
+        assert result == {
+            "tool": "openshell",
+            "version": "v0.0.101-rhaiv.0",
+            "sha256": "newsha",
+        }
+        content = cf.read_text()
+        assert "ARG OPENSHELL_IMAGE_TAG=v0.0.101-rhaiv.0" in content
+        assert "ARG OPENSHELL_DRIVER_SHA256=newsha" in content
+
+    def test_driver_sha_fetched_from_upstream_release(self, bump_versions, tmp_path):
+        """The driver tarball URL uses the upstream part of the rhaiv tag."""
+        cf = tmp_path / "Containerfile.openshell"
+        cf.write_text("ARG OPENSHELL_IMAGE_TAG=v0.0.90-rhaiv.0\n")
+
+        with (
+            mock.patch.object(
+                bump_versions, "_quay_latest_openshell", return_value="v0.0.101-rhaiv.3"
+            ),
+            mock.patch.object(bump_versions, "_sha256_of_url", return_value="newsha") as sha,
+            mock.patch.object(bump_versions, "OPENSHELL_CI_CF", cf),
+        ):
+            bump_versions.bump_openshell(check_only=False)
+
+        assert sha.call_args.args[0] == (
+            "https://github.com/NVIDIA/OpenShell/releases/download/"
+            "v0.0.101/openshell-driver-podman-x86_64-unknown-linux-gnu.tar.gz"
+        )
 
     def test_check_only_does_not_modify(self, bump_versions, tmp_path):
         cf = tmp_path / "Containerfile.openshell"
@@ -210,6 +238,7 @@ class TestBumpOpenshell:
             mock.patch.object(
                 bump_versions, "_quay_latest_openshell", return_value="v0.0.101-rhaiv.0"
             ),
+            mock.patch.object(bump_versions, "_sha256_of_url", return_value="newsha"),
             mock.patch.object(bump_versions, "OPENSHELL_CI_CF", cf),
         ):
             result = bump_versions.bump_openshell(check_only=True)
@@ -226,6 +255,7 @@ class TestBumpOpenshell:
             mock.patch.object(
                 bump_versions, "_quay_latest_openshell", return_value="v0.0.101-rhaiv.0"
             ),
+            mock.patch.object(bump_versions, "_sha256_of_url", return_value="newsha"),
             mock.patch.object(bump_versions, "OPENSHELL_CI_CF", cf),
         ):
             bump_versions.bump_openshell(check_only=False)

@@ -776,7 +776,13 @@ as soon as `odh-openshell-cli` publishes it. Before merging such a PR,
 confirm that `odh-openshell-gateway`, `odh-openshell-supervisor` and
 `odh-openshell-sandbox` carry the same tag (for example with
 `scripts/bump-versions.py --check --tool openshell`, which reports the
-highest tag all four share).
+highest tag all four share). A Renovate openshell PR also needs
+`OPENSHELL_DRIVER_SHA256` refreshed from the upstream release's
+`openshell-checksums-sha256.txt`, because the CI image fetches the podman
+compute driver (which the rhaiv gateway images do not ship) from the
+release matching the gateway version; `scripts/bump-versions.py --tool
+openshell` updates both. Without the refreshed sha the ci-openshell image
+build fails at the checksum check.
 
 ## Supervisor and Sandbox Runtime Images
 
