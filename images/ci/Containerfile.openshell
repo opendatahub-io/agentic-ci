@@ -27,7 +27,7 @@
 
 # OpenShell component version (image tag shared by CLI, gateway,
 # supervisor, and sandbox runtime).
-ARG OPENSHELL_IMAGE_TAG=v0.1.10-rhaiv.4
+ARG OPENSHELL_IMAGE_TAG=v0.1.11-rhaiv.1
 
 # CLI and gateway binaries copied from the published images.
 FROM quay.io/opendatahub/odh-openshell-cli:${OPENSHELL_IMAGE_TAG} AS cli
@@ -122,6 +122,19 @@ COPY --from=cli /usr/local/bin/openshell /usr/local/bin/openshell
 
 # OpenShell gateway server (binary from the published gateway image).
 COPY --from=gateway /usr/local/bin/openshell-gateway /usr/local/bin/openshell-gateway
+
+# OpenShell podman compute driver (binary from the published gateway
+# image). Since OpenShell v0.1.11 (NVIDIA/OpenShell#5914) the gateway no
+# longer drives podman in-process: it launches a separate
+# openshell-driver-podman binary and refuses to start without it.
+# /usr/libexec/openshell is one of the gateway's driver search dirs and
+# where the gateway image ships the driver
+# (opendatahub-io/openshell#213, first in v0.1.11-rhaiv.1); only the
+# podman driver is copied because gateway.toml selects it as the compute
+# driver and the CI image has no Docker.
+COPY --from=gateway --chmod=0555 \
+    /usr/libexec/openshell/openshell-driver-podman \
+    /usr/libexec/openshell/openshell-driver-podman
 
 # OpenShell supervisor and sandbox runtime images are pulled at runtime by
 # the gateway's podman driver. backends/openshell/gateway.py renders these

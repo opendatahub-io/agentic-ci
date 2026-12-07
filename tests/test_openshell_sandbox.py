@@ -225,6 +225,122 @@ def test_create_uses_detached_persistent_main_process():
     assert create_args[-3:] == ["--", "sleep", "infinity"]
 
 
+class TestDeleteWaitsForCleanup:
+    """Since OpenShell v0.1.11 the gateway deletes sandboxes in the background."""
+
+    # What `openshell sandbox get` prints on stderr for a missing sandbox,
+    # and an unrelated failure that must not read as a completed deletion.
+    # subprocess returns bytes without text=True, like the real polls.
+    _GONE = (
+        "Error:   × code: 'Some requested entity was not found', message: \"sandbox not found\"\n"
+    ).encode()
+    _TRANSIENT = "Error:   × connect error: transport error\n".encode()
+
+    @staticmethod
+    def _fake_run(results):
+        """A stand-in for ``sandbox._run``: the delete, then the get polls."""
+
+        def run(args, **kwargs):
+            assert args[:3] in (
+                ["openshell", "sandbox", "delete"],
+                ["openshell", "sandbox", "get"],
+            )
+            if args[2] == "get":
+                assert kwargs.get("capture_output"), "polls must capture their output"
+                assert kwargs.get("timeout") == sandbox._DELETE_POLL_TIMEOUT_SECONDS, (
+                    "polls must be bounded"
+                )
+            return results.pop(0)
+
+        return run
+
+    def test_returns_without_sleeping_when_the_sandbox_is_already_gone(self):
+        results = [
+            _completed(0),  # sandbox delete
+            _completed(1, stderr=self._GONE),  # sandbox get: sandbox gone
+        ]
+        fake_time = _fake_time()
+        with (
+            mock.patch.object(sandbox, "_run", side_effect=self._fake_run(results)) as run,
+            mock.patch.object(sandbox, "time", fake_time),
+        ):
+            sandbox.delete()
+        assert not results
+        assert run.call_count == 2
+        fake_time.sleep.assert_not_called()
+
+    def test_waits_until_the_sandbox_is_gone(self):
+        results = [
+            _completed(0),  # sandbox delete
+            _completed(0),  # sandbox get: cleanup still pending
+            _completed(0),  # sandbox get: cleanup still pending
+            _completed(1, stderr=self._GONE),  # sandbox get: sandbox gone
+        ]
+        fake_time = _fake_time()
+        with (
+            mock.patch.object(sandbox, "_run", side_effect=self._fake_run(results)) as run,
+            mock.patch.object(sandbox, "time", fake_time),
+        ):
+            sandbox.delete()
+        assert not results
+        assert run.call_count == 4
+        assert fake_time.sleep.call_count == 2
+        assert [c.args[0] for c in fake_time.sleep.call_args_list] == [
+            sandbox._DELETE_POLL_SECONDS
+        ] * 2
+
+    def test_a_poll_error_without_the_not_found_message_keeps_waiting(self):
+        results = [
+            _completed(0),  # sandbox delete
+            _completed(1, stderr=self._TRANSIENT),  # sandbox get: gateway error
+            _completed(1, stderr=self._GONE),  # sandbox get: sandbox gone
+        ]
+        with (
+            mock.patch.object(sandbox, "_run", side_effect=self._fake_run(results)) as run,
+            mock.patch.object(sandbox, "time", _fake_time()),
+        ):
+            sandbox.delete()
+        assert not results
+        assert run.call_count == 3
+
+    def test_raises_when_the_deletion_never_finishes(self):
+        with (
+            mock.patch.object(sandbox, "_run", side_effect=lambda *a, **k: _completed(0)) as run,
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            pytest.raises(RuntimeError, match="deletion did not finish"),
+        ):
+            sandbox.delete()
+        assert run.call_count == 4  # the delete, then three get polls
+
+    def test_a_hung_poll_keeps_waiting_and_names_the_failure(self):
+        def run(args, **kwargs):
+            if args[2] == "delete":
+                return _completed(0)
+            raise subprocess.TimeoutExpired(args, sandbox._DELETE_POLL_TIMEOUT_SECONDS)
+
+        with (
+            mock.patch.object(sandbox, "_run", side_effect=run) as calls,
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            pytest.raises(RuntimeError, match="sandbox get timed out"),
+        ):
+            sandbox.delete()
+        assert calls.call_count == 4  # the delete, then three get polls
+
+    def test_a_lasting_gateway_error_surfaces_in_the_timeout(self):
+        def run(args, **kwargs):
+            if args[2] == "delete":
+                return _completed(0)
+            return _completed(1, stderr=self._TRANSIENT)
+
+        with (
+            mock.patch.object(sandbox, "_run", side_effect=run) as calls,
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            pytest.raises(RuntimeError, match="connect error: transport error"),
+        ):
+            sandbox.delete()
+        assert calls.call_count == 4  # the delete, then three get polls
+
+
 def test_apply_policy_allows_hummingbird_binary_aliases():
     with (
         mock.patch.object(sandbox, "resolve_endpoints", return_value=["github.com:443:full"]),
