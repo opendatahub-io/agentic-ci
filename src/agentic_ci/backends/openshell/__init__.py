@@ -1102,9 +1102,22 @@ class OpenShellBackend(Backend):
     def stop(self):
         try:
             if gateway.is_running() and sandbox.exists():
-                sandbox.delete()
-                _clear_sandbox_identity()
-                log.section("Sandbox deleted")
+                try:
+                    sandbox.delete()
+                except RuntimeError as err:
+                    # A stalled cleanup must not flip a finished run's exit
+                    # code. The gateway is stopped right below either way,
+                    # so its record of the sandbox goes with it and the next
+                    # setup() starts from a fresh gateway: the sandbox's
+                    # containers, if still running, are then untracked and
+                    # no later stop can remove them.
+                    log.info(
+                        f"Sandbox deletion did not finish: {err}\n"
+                        "  Leftover sandbox containers may remain; check podman ps."
+                    )
+                else:
+                    _clear_sandbox_identity()
+                    log.section("Sandbox deleted")
             else:
                 _clear_sandbox_identity()
                 log.section("No sandbox to stop")

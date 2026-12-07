@@ -1055,9 +1055,60 @@ def exec_cmd_streaming(cmd):
     )
 
 
+# OpenShell v0.1.11 accepts a sandbox deletion and finishes the cleanup in
+# the background ("cleanup is pending"), and until it completes the gateway
+# refuses to delete a provider the sandbox still references ("provider
+# '<id>' is attached to sandbox(es): ..."). Deletion therefore waits for
+# the sandbox to disappear; the sandbox-recreation path in the backend
+# deletes the provider right after, and stop() reports the sandbox deleted.
+_DELETE_WAIT_SECONDS = 60.0
+_DELETE_POLL_SECONDS = 1.0
+# Each poll is bounded so a hung gateway cannot block the wait past its
+# deadline.
+_DELETE_POLL_TIMEOUT_SECONDS = 10.0
+# What ``openshell sandbox get`` prints on stderr once the sandbox is gone:
+# Error: code: 'Some requested entity was not found', message: "sandbox
+# not found". Only that means the deletion finished; any other failure
+# (a dead or hung gateway, a CLI error) keeps polling, so a transient
+# error cannot read as a completed deletion and resurface the provider
+# attachment race in the caller.
+_SANDBOX_NOT_FOUND = b"sandbox not found"
+
+
 def delete():
-    """Delete the sandbox."""
+    """Delete the sandbox and wait for the gateway to finish the cleanup."""
     _run(
         ["openshell", "sandbox", "delete", SANDBOX_NAME],
         check=True,
+    )
+    deadline = time.monotonic() + _DELETE_WAIT_SECONDS
+    last = "the sandbox was still present"
+    while True:
+        try:
+            result = _run(
+                ["openshell", "sandbox", "get", SANDBOX_NAME],
+                capture_output=True,
+                timeout=_DELETE_POLL_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            last = "sandbox get timed out"
+        else:
+            if result.returncode != 0:
+                if _SANDBOX_NOT_FOUND in result.stderr:
+                    return
+                stderr = result.stderr.decode("utf-8", "replace").strip()
+                if stderr:
+                    last = stderr.splitlines()[-1].strip()
+                else:
+                    last = f"exit status {result.returncode}"
+            else:
+                # A successful poll retires an earlier failure, so the
+                # timeout names the state of the actual last poll.
+                last = "the sandbox was still present"
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(_DELETE_POLL_SECONDS)
+    raise RuntimeError(
+        f"sandbox {SANDBOX_NAME} deletion did not finish within "
+        f"{_DELETE_WAIT_SECONDS:g}s; last poll: {last}"
     )
