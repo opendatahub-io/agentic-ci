@@ -37,7 +37,10 @@ def _wait_for_server(port, timeout=15):
             )
             if resp.status_code == 200:
                 return
-        except requests.ConnectionError:
+        except requests.RequestException:
+            # A starting MLflow server can refuse the connection or accept
+            # it and still miss the 2 s read deadline while warming up;
+            # any request failure here means "not ready yet", so retry.
             pass
         time.sleep(0.5)
     raise RuntimeError(f"MLflow server on port {port} did not start within {timeout}s")
