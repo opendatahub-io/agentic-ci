@@ -182,7 +182,7 @@ class TestRunRoutedSkill:
         assert classifier["effort"] == "low"
         assert classifier["extra_args"] == ["--max-turns", "10"]
         assert classifier["output_file"] == tmp_path / "_run" / "classifier-output.txt"
-        assert main["model"] == "claude-sonnet-4-5"
+        assert main["model"] == "claude-sonnet-5"
         assert main["effort"] == "high"
         assert main["extra_args"] is None
         assert main["output_file"] == tmp_path / "agent-output.txt"
@@ -191,7 +191,7 @@ class TestRunRoutedSkill:
         # The classifier changes no code: sandbox validation waits for the skill run.
         assert session.validates == [False, True]
         assert result.route == RouteDecision(
-            model="claude-sonnet-4-5", effort="high", tier="medium", source="classifier", reason="r"
+            model="claude-sonnet-5", effort="high", tier="medium", source="classifier", reason="r"
         )
 
     def test_config_model_tiers_override(self, tmp_path):
@@ -285,7 +285,7 @@ class TestRunRoutedSkill:
         assert result.rc == 1
         assert len(_classifier_runs()) == 1
         assert len(_main_runs()) == 2
-        assert all(run["model"] == "claude-sonnet-4-5" for run in _main_runs())
+        assert all(run["model"] == "claude-sonnet-5" for run in _main_runs())
 
     def test_route_file_cleared_in_execution_env_before_classifier(self, tmp_path):
         # On OpenShell the sandbox keeps a copy from an earlier run that the
@@ -391,7 +391,7 @@ class TestRunRoutedSkill:
             "backend": "podman",
             "default_model": "default-model",
             "tier": "medium",
-            "model": "claude-sonnet-4-5",
+            "model": "claude-sonnet-5",
             "effort": "high",
             "source": "classifier",
         }

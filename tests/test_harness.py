@@ -341,8 +341,8 @@ class TestClaudeCodeHarness:
         tiers = harness.default_model_tiers()
         assert set(tiers) == {"low", "medium", "high"}
         assert tiers["high"].model == harness.default_model()
-        assert tiers["low"] == ModelTier("claude-sonnet-4-5", "medium")
-        assert tiers["medium"] == ModelTier("claude-sonnet-4-5", "high")
+        assert tiers["low"] == ModelTier("claude-sonnet-5", "medium")
+        assert tiers["medium"] == ModelTier("claude-sonnet-5", "high")
         assert tiers["high"].effort == "high"
 
     def test_build_effort_args_none_is_empty(self):

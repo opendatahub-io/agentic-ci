@@ -62,8 +62,8 @@ MODEL_REGISTRY: dict[str, HarnessModels] = {
     "claude-code": HarnessModels(
         default="claude-opus-4-6",
         tiers={
-            "low": ModelTier("claude-sonnet-4-5", "medium"),
-            "medium": ModelTier("claude-sonnet-4-5", "high"),
+            "low": ModelTier("claude-sonnet-5", "medium"),
+            "medium": ModelTier("claude-sonnet-5", "high"),
             "high": ModelTier("claude-opus-4-6", "high"),
         },
         efforts=frozenset({"low", "medium", "high", "xhigh", "max"}),
