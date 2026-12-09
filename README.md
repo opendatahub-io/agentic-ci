@@ -580,7 +580,7 @@ config = SkillConfig(
     prompt_builder=my_prompt_fn,
     verdict_loader=my_verdict_fn,
     # Optional: override any tier; unlisted tiers keep the harness defaults.
-    model_tiers={"low": ModelTier("claude-sonnet-4-5", "low")},
+    model_tiers={"low": ModelTier("claude-sonnet-5", "low")},
 )
 result = run_routed_skill(config, ticket_key="PROJ-123", work_dir=work_dir, config_dir=cfg)
 print(result.rc, result.route.tier, result.route.model, result.route.source)
@@ -590,7 +590,7 @@ Default tiers, defined once in `agentic_ci.models.MODEL_REGISTRY` together with 
 
 | Harness | `low` | `medium` | `high` |
 |---|---|---|---|
-| Claude Code | `claude-sonnet-4-5`, effort `medium` | `claude-sonnet-4-5`, effort `high` | `claude-opus-4-6`, effort `high` |
+| Claude Code | `claude-sonnet-5`, effort `medium` | `claude-sonnet-5`, effort `high` | `claude-opus-4-6`, effort `high` |
 | OpenCode | `google-vertex/claude-sonnet-4-5@20250929`, no variant | `google-vertex/claude-sonnet-4-5@20250929`, variant `high` | `google-vertex/claude-opus-4-6@default`, variant `high` |
 | Codex | `gpt-6-luna`, effort `xhigh` | `gpt-6-luna`, effort `xhigh` | `gpt-6-sol`, effort `high` |
 
