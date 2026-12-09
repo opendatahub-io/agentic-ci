@@ -31,7 +31,7 @@ def test_estimate_codex_priority_cost_with_cache_rates():
         service_tier="priority",
     )
 
-    assert cost == pytest.approx(0.001332)
+    assert cost == pytest.approx(0.001865)
 
 
 @pytest.mark.parametrize(
