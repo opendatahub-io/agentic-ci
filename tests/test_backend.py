@@ -8,6 +8,7 @@ from unittest import mock
 
 import pytest
 
+from agentic_ci.backend import Backend
 from agentic_ci.backends import create_backend
 from agentic_ci.backends.local import LocalBackend
 from agentic_ci.backends.openshell import (
@@ -368,6 +369,10 @@ def test_openshell_reuses_sandbox_when_auth_mode_matches(
     with (
         mock.patch("agentic_ci.backends.openshell.gateway.is_running", return_value=True),
         mock.patch("agentic_ci.backends.openshell.sandbox.exists", return_value=True),
+        mock.patch(
+            "agentic_ci.backends.openshell.sandbox.record",
+            return_value={"id": "test-id", "name": "ci", "phase": "Ready"},
+        ),
         mock.patch("agentic_ci.backends.openshell.provider.provider_exists", return_value=True),
         mock.patch("agentic_ci.backends.openshell.provider.auth_mode", return_value="openai"),
         mock.patch("agentic_ci.backends.openshell.provider.setup") as setup_provider,
@@ -398,6 +403,10 @@ def test_openshell_recreates_sandbox_when_provider_profile_was_updated(
     with (
         mock.patch("agentic_ci.backends.openshell.gateway.is_running", return_value=True),
         mock.patch("agentic_ci.backends.openshell.sandbox.exists", return_value=True),
+        mock.patch(
+            "agentic_ci.backends.openshell.sandbox.record",
+            return_value={"id": "test-id", "name": "ci", "phase": "Ready"},
+        ),
         mock.patch("agentic_ci.backends.openshell.provider.provider_exists", return_value=True),
         mock.patch("agentic_ci.backends.openshell.provider.auth_mode", return_value="openai"),
         mock.patch("agentic_ci.backends.openshell.provider.delete") as delete_provider,
@@ -503,6 +512,10 @@ def test_openshell_recreates_codex_sandbox_when_openai_key_changes(monkeypatch, 
     with (
         mock.patch("agentic_ci.backends.openshell.gateway.is_running", return_value=True),
         mock.patch("agentic_ci.backends.openshell.sandbox.exists", return_value=True),
+        mock.patch(
+            "agentic_ci.backends.openshell.sandbox.record",
+            return_value={"id": "test-id", "name": "ci", "phase": "Ready"},
+        ),
         mock.patch("agentic_ci.backends.openshell.provider.provider_exists", return_value=True),
         mock.patch("agentic_ci.backends.openshell.provider.auth_mode", return_value="openai"),
         mock.patch("agentic_ci.backends.openshell.provider.delete") as delete_provider,
@@ -538,6 +551,10 @@ def test_openshell_recreates_sandbox_when_auth_mode_changes(monkeypatch, tmp_pat
     with (
         mock.patch("agentic_ci.backends.openshell.gateway.is_running", return_value=True),
         mock.patch("agentic_ci.backends.openshell.sandbox.exists", return_value=True),
+        mock.patch(
+            "agentic_ci.backends.openshell.sandbox.record",
+            return_value={"id": "test-id", "name": "ci", "phase": "Ready"},
+        ),
         mock.patch("agentic_ci.backends.openshell.provider.provider_exists", return_value=True),
         mock.patch("agentic_ci.backends.openshell.provider.auth_mode", return_value="vertex"),
         mock.patch("agentic_ci.backends.openshell.provider.delete") as delete_provider,
@@ -573,6 +590,10 @@ def test_openshell_recreates_legacy_builtin_openai_provider(monkeypatch, tmp_pat
     with (
         mock.patch("agentic_ci.backends.openshell.gateway.is_running", return_value=True),
         mock.patch("agentic_ci.backends.openshell.sandbox.exists", return_value=True),
+        mock.patch(
+            "agentic_ci.backends.openshell.sandbox.record",
+            return_value={"id": "test-id", "name": "ci", "phase": "Ready"},
+        ),
         mock.patch("agentic_ci.backends.openshell.provider.provider_exists", return_value=True),
         mock.patch("agentic_ci.backends.openshell.provider._run", return_value=listing),
         mock.patch("agentic_ci.backends.openshell.provider.delete") as delete_provider,
@@ -614,6 +635,10 @@ def test_openshell_recreates_legacy_vertex_provider(monkeypatch, tmp_path, legac
     with (
         mock.patch("agentic_ci.backends.openshell.gateway.is_running", return_value=True),
         mock.patch("agentic_ci.backends.openshell.sandbox.exists", return_value=True),
+        mock.patch(
+            "agentic_ci.backends.openshell.sandbox.record",
+            return_value={"id": "test-id", "name": "ci", "phase": "Ready"},
+        ),
         mock.patch("agentic_ci.backends.openshell.provider.provider_exists", return_value=True),
         mock.patch("agentic_ci.backends.openshell.provider._run", return_value=listing),
         mock.patch("agentic_ci.backends.openshell.provider.delete") as delete_provider,
@@ -646,7 +671,11 @@ def test_openshell_restarts_gateway_when_config_changed(monkeypatch, tmp_path):
         ),
         mock.patch("agentic_ci.backends.openshell.gateway.stop") as stop_gateway,
         mock.patch("agentic_ci.backends.openshell.gateway.start") as start_gateway,
-        mock.patch("agentic_ci.backends.openshell.sandbox.exists", side_effect=[True, False]),
+        mock.patch("agentic_ci.backends.openshell.sandbox.exists", return_value=False),
+        mock.patch(
+            "agentic_ci.backends.openshell.sandbox.record",
+            return_value={"id": "test-id", "name": "ci", "phase": "Ready"},
+        ),
         mock.patch("agentic_ci.backends.openshell.sandbox.delete") as delete_sandbox,
         mock.patch("agentic_ci.backends.openshell.provider.provider_exists", return_value=False),
         mock.patch("agentic_ci.backends.openshell.provider.setup"),
@@ -698,6 +727,10 @@ def test_openshell_recreates_sandbox_when_identity_changes(monkeypatch, tmp_path
     with (
         mock.patch("agentic_ci.backends.openshell.gateway.is_running", return_value=True),
         mock.patch("agentic_ci.backends.openshell.sandbox.exists", return_value=True),
+        mock.patch(
+            "agentic_ci.backends.openshell.sandbox.record",
+            return_value={"id": "test-id", "name": "ci", "phase": "Ready"},
+        ),
         mock.patch("agentic_ci.backends.openshell.provider.provider_exists", return_value=True),
         mock.patch("agentic_ci.backends.openshell.provider.auth_mode", return_value="openai"),
         mock.patch("agentic_ci.backends.openshell.provider.setup") as setup_provider,
@@ -792,6 +825,10 @@ def test_openshell_reuses_oauth_sandbox_without_provider(monkeypatch, tmp_path):
     with (
         mock.patch("agentic_ci.backends.openshell.gateway.is_running", return_value=True),
         mock.patch("agentic_ci.backends.openshell.sandbox.exists", return_value=True),
+        mock.patch(
+            "agentic_ci.backends.openshell.sandbox.record",
+            return_value={"id": "test-id", "name": "ci", "phase": "Ready"},
+        ),
         mock.patch("agentic_ci.backends.openshell.provider.provider_exists", return_value=False),
         mock.patch("agentic_ci.backends.openshell.provider.delete") as delete_provider,
         mock.patch("agentic_ci.backends.openshell.sandbox.delete") as delete_sandbox,
@@ -816,6 +853,10 @@ def test_openshell_rejects_providerless_sandbox_without_identity(monkeypatch, tm
     with (
         mock.patch("agentic_ci.backends.openshell.gateway.is_running", return_value=True),
         mock.patch("agentic_ci.backends.openshell.sandbox.exists", return_value=True),
+        mock.patch(
+            "agentic_ci.backends.openshell.sandbox.record",
+            return_value={"id": "test-id", "name": "ci", "phase": "Ready"},
+        ),
         mock.patch("agentic_ci.backends.openshell.provider.provider_exists", return_value=False),
         mock.patch("agentic_ci.backends.openshell.sandbox.create") as create_sandbox,
         pytest.raises(RuntimeError, match="sandbox identity"),
@@ -835,6 +876,10 @@ def test_openshell_rejects_providerless_sandbox_with_corrupt_auth_mode(monkeypat
     with (
         mock.patch("agentic_ci.backends.openshell.gateway.is_running", return_value=True),
         mock.patch("agentic_ci.backends.openshell.sandbox.exists", return_value=True),
+        mock.patch(
+            "agentic_ci.backends.openshell.sandbox.record",
+            return_value={"id": "test-id", "name": "ci", "phase": "Ready"},
+        ),
         mock.patch("agentic_ci.backends.openshell.provider.provider_exists", return_value=False),
         pytest.raises(RuntimeError, match="no identifiable provider"),
     ):
@@ -898,6 +943,10 @@ def test_openshell_rejects_providerless_sandbox_for_provider_auth_mode(monkeypat
     with (
         mock.patch("agentic_ci.backends.openshell.gateway.is_running", return_value=True),
         mock.patch("agentic_ci.backends.openshell.sandbox.exists", return_value=True),
+        mock.patch(
+            "agentic_ci.backends.openshell.sandbox.record",
+            return_value={"id": "test-id", "name": "ci", "phase": "Ready"},
+        ),
         mock.patch("agentic_ci.backends.openshell.provider.provider_exists", return_value=False),
         pytest.raises(RuntimeError, match="no identifiable provider"),
     ):
@@ -914,6 +963,10 @@ def test_openshell_switches_from_api_key_to_oauth(monkeypatch, tmp_path):
     with (
         mock.patch("agentic_ci.backends.openshell.gateway.is_running", return_value=True),
         mock.patch("agentic_ci.backends.openshell.sandbox.exists", return_value=True),
+        mock.patch(
+            "agentic_ci.backends.openshell.sandbox.record",
+            return_value={"id": "test-id", "name": "ci", "phase": "Ready"},
+        ),
         mock.patch("agentic_ci.backends.openshell.provider.provider_exists", return_value=True),
         mock.patch("agentic_ci.backends.openshell.provider.auth_mode", return_value="api-key"),
         mock.patch("agentic_ci.backends.openshell.provider.delete") as delete_provider,
@@ -942,6 +995,10 @@ def test_openshell_switches_from_oauth_to_api_key(monkeypatch, tmp_path):
     with (
         mock.patch("agentic_ci.backends.openshell.gateway.is_running", return_value=True),
         mock.patch("agentic_ci.backends.openshell.sandbox.exists", return_value=True),
+        mock.patch(
+            "agentic_ci.backends.openshell.sandbox.record",
+            return_value={"id": "test-id", "name": "ci", "phase": "Ready"},
+        ),
         mock.patch("agentic_ci.backends.openshell.provider.provider_exists", return_value=False),
         mock.patch("agentic_ci.backends.openshell.provider.delete") as delete_provider,
         mock.patch("agentic_ci.backends.openshell.sandbox.delete") as delete_sandbox,
@@ -1492,3 +1549,43 @@ class TestClearWorkdirFile:
     def test_unencodable_name_returns_false_without_raising(self, tmp_path):
         backend = LocalBackend(workdir=str(tmp_path), harness=ClaudeCodeHarness())
         assert backend.clear_workdir_file("\ud800.json") is False
+
+
+class TestStopQuietly:
+    """stop_quietly() runs the teardown without masking a cancellation."""
+
+    def test_reports_a_calledprocess_error_and_keeps_going(self):
+        backend = mock.Mock()
+        backend.stop.side_effect = subprocess.CalledProcessError(
+            1, ["openshell", "sandbox", "delete"]
+        )
+        notes = []
+        Backend.stop_quietly(backend, notes.append)
+        backend.stop.assert_called_once_with()
+        assert len(notes) == 1
+        assert "Cleanup after the interrupt failed" in notes[0]
+
+    def test_lets_other_errors_escape(self):
+        # Only the subprocess failure family (a nonzero exit or a
+        # spawn-level OSError) is quieted; a broken teardown of any other
+        # kind still surfaces.
+        backend = mock.Mock()
+        backend.stop.side_effect = RuntimeError("teardown exploded")
+        with pytest.raises(RuntimeError, match="teardown exploded"):
+            Backend.stop_quietly(backend, lambda _msg: None)
+
+    def test_reports_a_spawn_oserror_and_keeps_going(self):
+        backend = mock.Mock()
+        backend.stop.side_effect = BlockingIOError("EAGAIN")
+        notes = []
+        Backend.stop_quietly(backend, notes.append)
+        backend.stop.assert_called_once_with()
+        assert len(notes) == 1
+        assert "Cleanup after the interrupt failed" in notes[0]
+
+    def test_is_quiet_on_success(self):
+        backend = mock.Mock()
+        notes = []
+        Backend.stop_quietly(backend, notes.append)
+        backend.stop.assert_called_once_with()
+        assert notes == []

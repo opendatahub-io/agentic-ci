@@ -263,6 +263,16 @@ class _AgentSession:
                 log.warning("Failed to start OTEL collector, continuing without telemetry")
         try:
             self.backend.setup(otel_port=self.otel_port)
+        except KeyboardInterrupt:
+            # __exit__ does not run when __enter__ raises, so release the
+            # collector and any half-started backend here. The interrupt must
+            # stay the surfaced outcome: a cleanup failure here is reported,
+            # not raised (the backend keeps its preserve state for a retry).
+            if self._otel_proc:
+                stop_collector(self._otel_proc)
+                self._otel_proc = None
+            self.backend.stop_quietly(log.warning)
+            raise
         except BaseException:
             # __exit__ does not run when __enter__ raises, so release the
             # collector and any half-started backend here.

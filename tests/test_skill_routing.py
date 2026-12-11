@@ -1,10 +1,12 @@
 """Tests for run_routed_skill() and the _AgentSession runner in skill.py."""
 
 import json
+import subprocess
 from unittest import mock
 
 import pytest
 
+from agentic_ci.backend import Backend
 from agentic_ci.harness import create_harness
 from agentic_ci.routing import ModelTier, RouteDecision, route_path
 from agentic_ci.sandbox_profile import Resources, SandboxProfile
@@ -489,6 +491,39 @@ class TestAgentSession:
         assert session.last_effort == "high"
         assert session.last_subagent_effort is None
         assert session.last_rc == 0
+
+    def test_interrupted_setup_keeps_the_interrupt_when_cleanup_fails(
+        self, tmp_path, caplog, monkeypatch
+    ):
+        # __enter__'s KeyboardInterrupt backstop: a teardown failure is
+        # reported (stop_quietly), and the KeyboardInterrupt itself stays the
+        # surfaced outcome.
+        class InterruptedBackend(RecordingBackend):
+            stop_quietly = Backend.stop_quietly
+
+            def setup(self, otel_port=None):
+                self.calls.append(("setup", otel_port))
+                raise KeyboardInterrupt
+
+            def stop(self):
+                raise subprocess.CalledProcessError(1, ["openshell", "sandbox", "delete", "ci"])
+
+        backend = InterruptedBackend()
+        harness = create_harness("claude-code")
+        with (
+            mock.patch("agentic_ci.skill.create_backend", return_value=backend),
+            mock.patch("agentic_ci.skill.create_harness", return_value=harness),
+            mock.patch.object(
+                type(harness), "supports_otel", new_callable=mock.PropertyMock
+            ) as otel,
+        ):
+            otel.return_value = False
+            with pytest.raises(KeyboardInterrupt):
+                with _AgentSession(tmp_path, verdict_path=tmp_path / "v.json"):
+                    pass
+        assert any(
+            "Cleanup after the interrupt failed" in rec.getMessage() for rec in caplog.records
+        )
 
     def test_completion_file_overrides_verdict_path_for_one_run(self, tmp_path, monkeypatch):
         monkeypatch.delenv("CLAUDE_REASONING_EFFORT", raising=False)
