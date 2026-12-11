@@ -13,7 +13,7 @@
 # x86_64 only.
 
 ARG CLAUDE_CODE_BASE_IMAGE=quay.io/aipcc/base-images/agentic/claude-code:2.1.316@sha256:e08772229e3d2230b49d761fb27249e7dde61119ea5c263bbabc6d9053fd8af9
-FROM registry.access.redhat.com/hi/nodejs:26-builder@sha256:68b8467d81c3b97d1ab400104a024ac959326f86af1171a08a4bf2ba6bc476d0 AS builder
+FROM registry.access.redhat.com/hi/nodejs:26-builder@sha256:ea72ededc5b1ea07a55509a6fc9d1cc047cb5f5cef5f999149cca5a02e1560d1 AS builder
 
 # Setup shim (images/runner/shared/agentic-ci-sandbox-setup.c), compiled
 # statically on the same pinned builder. Only the binary reaches the final
@@ -35,8 +35,8 @@ FROM ${CLAUDE_CODE_BASE_IMAGE}
 ARG UV_VERSION=0.13.12
 ARG UV_SHA256=0161ae6528adaf5e9d4520bdbe8d55f88de35a3ee6e1ec2db6da9b0358e859f1
 
-ARG SHELLCHECK_VERSION=0.11.0
-ARG SHELLCHECK_SHA256=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+ARG SHELLCHECK_VERSION=0.12.0
+ARG SHELLCHECK_SHA256=28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
 
 ARG SHFMT_VERSION=3.15.0
 ARG SHFMT_SHA256=f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41
