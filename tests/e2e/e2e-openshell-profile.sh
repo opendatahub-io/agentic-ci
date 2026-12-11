@@ -75,6 +75,17 @@
 # and fmt pass as validate commands (gcc in the image is the linker), that the
 # agent's env script puts cargo first on PATH with CARGO_HOME outside the
 # workdir, and that discard_before_download keeps target/ out of the download.
+# Section 15 drives the stalled-deletion recovery end to end: it plants a
+# live decoy container labeled with the sandbox's id, makes the sandbox
+# deletion stall (the driver mocks sandbox.delete to raise) and re-runs
+# setup, so the recreation branch executes the whole recovery for real: the
+# reclaim removes the decoy and the old sandbox's containers, the gateway
+# restarts, the provider is reconfigured and a replacement sandbox is
+# created. Section 16 plants a live decoy container labeled with the
+# sandbox's id and runs the stalled-deletion reclamation: the decoy and the
+# real sandbox container (the label is on it too) must both be removed and
+# no labeled container may remain. It removes the live sandbox's container,
+# exactly what the wedged cleanup would have done, so it runs last.
 #
 # No LLM call is made. The providers need a credential to be created, so fake
 # ones are used and a real OPENAI_API_KEY, ANTHROPIC_API_KEY or Google
@@ -2197,6 +2208,146 @@ assert_ok "rust agent: CARGO_HOME is outside the workdir" \
     grep -qx "CARGO_HOME=/sandbox/.local/cargo" <<<"$RUST_OUT"
 assert_ok "rust: target/ is absent from the downloaded workdir" test ! -e "$RUST_W/target"
 assert_ok "rust: the Cargo.lock cargo fetch wrote was downloaded" test -s "$RUST_W/Cargo.lock"
+
+# ============================================================================
+print_header "=== 15. Stalled-deletion recovery end to end ==="
+# The stalled-deletion recovery in setup() reclaims the stalled sandbox's
+# containers by the openshell.ai/sandbox-id podman label, restarts the
+# gateway, reconfigures the provider and creates a replacement sandbox. The
+# driver plants a live decoy container carrying the label, then re-runs
+# setup with the deletion mocked to stall, so the recreation branch drives
+# the whole recovery for real. Afterwards no container may carry the old
+# sandbox's label, and the replacement sandbox must be a different record.
+# This leaves a replacement sandbox behind; the reclaim-check section runs
+# after it.
+RECOVERY_LOG="$TMPDIR_E2E/recovery-check.log"
+driver recovery-check --image "$CODEX_SANDBOX" --workdir "$WORKDIR" > "$RECOVERY_LOG" 2>&1 || true
+RECOVERY_OUT="$(tr -d '\r' < "$RECOVERY_LOG")"
+if grep -q "DRIVER_OK recovery-check" <<<"$RECOVERY_OUT"; then
+    pass "recovery: the driver completed"
+else
+    fail "recovery: the driver completed"
+    tail -60 "$RECOVERY_LOG"
+fi
+assert_py "recovery: the decoy was live in the before-list" '
+import sys
+log = open(sys.argv[1]).read()
+before = next(l for l in log.splitlines() if l.startswith("RECOVERY_BEFORE ")).split(" ", 1)[1]
+names = [n for n in before.split(",") if n]
+assert "ci-recovery-decoy" in names, before
+others = [n for n in names if n != "ci-recovery-decoy"]
+assert others, f"only the decoy carried the label: {names}"
+' "$RECOVERY_LOG"
+assert_py "recovery: the replacement sandbox id differs from the stalled one" '
+import sys
+log = open(sys.argv[1]).read()
+old = next(l for l in log.splitlines() if l.startswith("RECOVERY_OLD_ID ")).split(" ", 1)[1].strip()
+new = next(l for l in log.splitlines() if l.startswith("RECOVERY_NEW_ID ")).split(" ", 1)[1].strip()
+assert old, "no RECOVERY_OLD_ID line in the log"
+assert new, "no RECOVERY_NEW_ID line in the log"
+assert new != old, f"the replacement sandbox kept the stalled id: {old}"
+' "$RECOVERY_LOG"
+assert_ok "recovery: no containers remain with the old label (left=0)" \
+    grep -qx 'RECOVERY_LEFT 0' <<<"$RECOVERY_OUT"
+assert_ok "recovery: no volumes remain with the old label (volumes_left=0)" \
+    grep -qx 'RECOVERY_VOLUMES_LEFT 0' <<<"$RECOVERY_OUT"
+assert_ok "recovery: no secrets remain with the old id (secrets_left=0)" \
+    grep -qx 'RECOVERY_SECRETS_LEFT 0' <<<"$RECOVERY_OUT"
+assert_py "recovery: the sandbox's volumes were inventoried before the recovery" '
+import sys
+log = open(sys.argv[1]).read()
+before = next(l for l in log.splitlines() if l.startswith("RECOVERY_VOLUMES_BEFORE ")).split(" ", 1)[1]
+assert [v for v in before.split(",") if v], "no volume carried the label before the recovery"
+' "$RECOVERY_LOG"
+assert_py "recovery: at least one id-anchored secret existed before the recovery" '
+import sys
+log = open(sys.argv[1]).read()
+before = next(l for l in log.splitlines() if l.startswith("RECOVERY_SECRETS_BEFORE ")).split(" ", 1)[1]
+assert [n for n in before.split(",") if n], "no id-anchored secret existed before the recovery"
+' "$RECOVERY_LOG"
+assert_ok "recovery: the gateway restart was logged" \
+    grep -q "Restarting OpenShell gateway after a stalled sandbox deletion" "$RECOVERY_LOG"
+
+# ============================================================================
+print_header "=== 16. Stalled-deletion reclaim: live old container ==="
+# The stalled-deletion recovery in setup() stops and removes the stalled
+# sandbox's containers by the openshell.ai/sandbox-id podman label before the
+# gateway restart. The driver plants a live decoy container carrying that
+# label next to the real sandbox container, then runs the reclaim: the decoy
+# and the real sandbox container must both be gone afterwards. The driver
+# also lists the containers labeled as the sandbox workload
+# (openshell.ai/isolation-role=sandbox, a label the supervisor does not
+# carry) before and after the reclaim, so the check fails if the reclaim
+# leaves the workload container behind. This removes the live sandbox's own
+# container, exactly what the wedged cleanup would have done, which is why
+# this is the last section: after it, the script must not touch the sandbox.
+RECLAIM_LOG="$TMPDIR_E2E/reclaim-check.log"
+driver reclaim-check > "$RECLAIM_LOG" 2>&1 || true
+RECLAIM_OUT="$(tr -d '\r' < "$RECLAIM_LOG")"
+if grep -q "DRIVER_OK reclaim-check" <<<"$RECLAIM_OUT"; then
+    pass "reclaim: the driver completed"
+else
+    fail "reclaim: the driver completed"
+    tail -60 "$RECLAIM_LOG"
+fi
+assert_ok "reclaim: the decoy was running before the reclaim" \
+    grep -qx 'RECLAIM_DECOY_RUNNING true' <<<"$RECLAIM_OUT"
+assert_py "reclaim: the decoy was live in the before-list" '
+import sys
+log = open(sys.argv[1]).read()
+before = next(l for l in log.splitlines() if l.startswith("RECLAIM_BEFORE ")).split(" ", 1)[1]
+names = [n for n in before.split(",") if n]
+assert "ci-reclaim-decoy" in names, before
+' "$RECLAIM_LOG"
+assert_py "reclaim: the real sandbox container was in the before-list" '
+import sys
+log = open(sys.argv[1]).read()
+before = next(l for l in log.splitlines() if l.startswith("RECLAIM_BEFORE ")).split(" ", 1)[1]
+names = [n for n in before.split(",") if n]
+others = [n for n in names if n != "ci-reclaim-decoy"]
+assert others, f"only the decoy carried the label: {names}"
+' "$RECLAIM_LOG"
+assert_py "reclaim: the workload container was in the before-list" '
+import sys
+log = open(sys.argv[1]).read()
+workload = next(l for l in log.splitlines() if l.startswith("RECLAIM_WORKLOAD ")).split(" ", 1)[1]
+before = next(l for l in log.splitlines() if l.startswith("RECLAIM_BEFORE ")).split(" ", 1)[1]
+w = [n for n in workload.split(",") if n]
+b = [n for n in before.split(",") if n]
+assert w, "no container carried the workload isolation-role label"
+missing = [n for n in w if n not in b]
+assert not missing, f"workload container(s) not in the label list: {missing} (before={b})"
+' "$RECLAIM_LOG"
+assert_py "reclaim: the reclaim removed every container it found" '
+import sys
+log = open(sys.argv[1]).read()
+before = next(l for l in log.splitlines() if l.startswith("RECLAIM_BEFORE ")).split(" ", 1)[1]
+removed = next(l for l in log.splitlines() if l.startswith("RECLAIM_REMOVED ")).split(" ", 1)[1]
+b = sorted(filter(None, before.split(",")))
+r = sorted(filter(None, removed.split(",")))
+assert "ci-reclaim-decoy" in r, removed
+assert b and b == r, f"before={b} removed={r}"
+' "$RECLAIM_LOG"
+assert_ok "reclaim: no containers remain with the label (left=0)" \
+    grep -qx 'RECLAIM_LEFT 0' <<<"$RECLAIM_OUT"
+assert_ok "reclaim: no workload containers remain (workload_left=0)" \
+    grep -qx 'RECLAIM_WORKLOAD_LEFT 0' <<<"$RECLAIM_OUT"
+assert_ok "reclaim: no volumes remain with the label (volumes_left=0)" \
+    grep -qx 'RECLAIM_VOLUMES_LEFT 0' <<<"$RECLAIM_OUT"
+assert_ok "reclaim: no secrets remain with the id (secrets_left=0)" \
+    grep -qx 'RECLAIM_SECRETS_LEFT 0' <<<"$RECLAIM_OUT"
+assert_py "reclaim: the sandbox's volumes were inventoried before the reclaim" '
+import sys
+log = open(sys.argv[1]).read()
+before = next(l for l in log.splitlines() if l.startswith("RECLAIM_VOLUMES_BEFORE ")).split(" ", 1)[1]
+assert [v for v in before.split(",") if v], "no volume carried the label before the reclaim"
+' "$RECLAIM_LOG"
+assert_py "reclaim: at least one id-anchored secret existed before the reclaim" '
+import sys
+log = open(sys.argv[1]).read()
+before = next(l for l in log.splitlines() if l.startswith("RECLAIM_SECRETS_BEFORE ")).split(" ", 1)[1]
+assert [n for n in before.split(",") if n], "no id-anchored secret existed before the reclaim"
+' "$RECLAIM_LOG"
 
 echo ""
 print_header "=== All test sections complete ==="
