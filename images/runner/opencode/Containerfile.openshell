@@ -12,7 +12,7 @@
 #
 # x86_64 only.
 
-ARG OPENCODE_BASE_IMAGE=quay.io/aipcc/base-images/agentic/opencode:1.19.0@sha256:e19128aeaaa038e029ff44fb4d43705344023de04ef65c36402c14c9dc5e5b1e
+ARG OPENCODE_BASE_IMAGE=quay.io/aipcc/base-images/agentic/opencode:2.4.3@sha256:fe28ac8c0bda3d8a96e301d9571e97096cd12db163a7cd1f299d8647b1475caf
 FROM registry.access.redhat.com/hi/nodejs:26-builder@sha256:ea72ededc5b1ea07a55509a6fc9d1cc047cb5f5cef5f999149cca5a02e1560d1 AS builder
 
 # Setup shim (images/runner/shared/agentic-ci-sandbox-setup.c), compiled
