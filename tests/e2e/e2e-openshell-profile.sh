@@ -75,6 +75,11 @@
 # and fmt pass as validate commands (gcc in the image is the linker), that the
 # agent's env script puts cargo first on PATH with CARGO_HOME outside the
 # workdir, and that discard_before_download keeps target/ out of the download.
+# Section 15 plants a live decoy container labeled with the sandbox's id and
+# runs the stalled-deletion reclamation: the decoy and the real sandbox
+# container (the label is on it too) must both be removed and no labeled
+# container may remain. It removes the live sandbox's container, exactly what
+# the wedged cleanup would have done, so it runs last.
 #
 # No LLM call is made. The providers need a credential to be created, so fake
 # ones are used and a real OPENAI_API_KEY, ANTHROPIC_API_KEY or Google
@@ -2197,6 +2202,71 @@ assert_ok "rust agent: CARGO_HOME is outside the workdir" \
     grep -qx "CARGO_HOME=/sandbox/.local/cargo" <<<"$RUST_OUT"
 assert_ok "rust: target/ is absent from the downloaded workdir" test ! -e "$RUST_W/target"
 assert_ok "rust: the Cargo.lock cargo fetch wrote was downloaded" test -s "$RUST_W/Cargo.lock"
+
+# ============================================================================
+print_header "=== 15. Stalled-deletion reclaim: live old container ==="
+# The stalled-deletion recovery in setup() stops and removes the stalled
+# sandbox's containers by the openshell.ai/sandbox-id podman label before the
+# gateway restart. The driver plants a live decoy container carrying that
+# label next to the real sandbox container, then runs the reclaim: the decoy
+# and the real sandbox container must both be gone afterwards. The driver
+# also lists the containers labeled as the sandbox workload
+# (openshell.ai/isolation-role=sandbox, a label the supervisor does not
+# carry) before and after the reclaim, so the check fails if the reclaim
+# leaves the workload container behind. This removes the live sandbox's own
+# container, exactly what the wedged cleanup would have done, which is why
+# this is the last section: after it, the script must not touch the sandbox.
+RECLAIM_LOG="$TMPDIR_E2E/reclaim-check.log"
+driver reclaim-check > "$RECLAIM_LOG" 2>&1 || true
+RECLAIM_OUT="$(tr -d '\r' < "$RECLAIM_LOG")"
+if grep -q "DRIVER_OK reclaim-check" <<<"$RECLAIM_OUT"; then
+    pass "reclaim: the driver completed"
+else
+    fail "reclaim: the driver completed"
+    tail -60 "$RECLAIM_LOG"
+fi
+assert_ok "reclaim: the decoy was running before the reclaim" \
+    grep -qx 'RECLAIM_DECOY_RUNNING true' <<<"$RECLAIM_OUT"
+assert_py "reclaim: the decoy was live in the before-list" '
+import sys
+log = open(sys.argv[1]).read()
+before = next(l for l in log.splitlines() if l.startswith("RECLAIM_BEFORE ")).split(" ", 1)[1]
+names = [n for n in before.split(",") if n]
+assert "ci-reclaim-decoy" in names, before
+' "$RECLAIM_LOG"
+assert_py "reclaim: the real sandbox container was in the before-list" '
+import sys
+log = open(sys.argv[1]).read()
+before = next(l for l in log.splitlines() if l.startswith("RECLAIM_BEFORE ")).split(" ", 1)[1]
+names = [n for n in before.split(",") if n]
+others = [n for n in names if n != "ci-reclaim-decoy"]
+assert others, f"only the decoy carried the label: {names}"
+' "$RECLAIM_LOG"
+assert_py "reclaim: the workload container was in the before-list" '
+import sys
+log = open(sys.argv[1]).read()
+workload = next(l for l in log.splitlines() if l.startswith("RECLAIM_WORKLOAD ")).split(" ", 1)[1]
+before = next(l for l in log.splitlines() if l.startswith("RECLAIM_BEFORE ")).split(" ", 1)[1]
+w = [n for n in workload.split(",") if n]
+b = [n for n in before.split(",") if n]
+assert w, "no container carried the workload isolation-role label"
+missing = [n for n in w if n not in b]
+assert not missing, f"workload container(s) not in the label list: {missing} (before={b})"
+' "$RECLAIM_LOG"
+assert_py "reclaim: the reclaim removed every container it found" '
+import sys
+log = open(sys.argv[1]).read()
+before = next(l for l in log.splitlines() if l.startswith("RECLAIM_BEFORE ")).split(" ", 1)[1]
+removed = next(l for l in log.splitlines() if l.startswith("RECLAIM_REMOVED ")).split(" ", 1)[1]
+b = sorted(filter(None, before.split(",")))
+r = sorted(filter(None, removed.split(",")))
+assert "ci-reclaim-decoy" in r, removed
+assert b and b == r, f"before={b} removed={r}"
+' "$RECLAIM_LOG"
+assert_ok "reclaim: no containers remain with the label (left=0)" \
+    grep -qx 'RECLAIM_LEFT 0' <<<"$RECLAIM_OUT"
+assert_ok "reclaim: no workload containers remain (workload_left=0)" \
+    grep -qx 'RECLAIM_WORKLOAD_LEFT 0' <<<"$RECLAIM_OUT"
 
 echo ""
 print_header "=== All test sections complete ==="

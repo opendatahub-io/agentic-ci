@@ -1,9 +1,11 @@
 """Tests for reasoning effort handling in the ``agentic-ci run`` command."""
 
 import argparse
+import subprocess
 
 import pytest
 
+from agentic_ci.backend import Backend
 from agentic_ci.cli import cmd_run
 from agentic_ci.harness import create_harness
 
@@ -56,6 +58,24 @@ def test_default_effort_is_high(tmp_path, monkeypatch):
     assert _run(_args(tmp_path), backend, create_harness("claude-code")) == 0
     assert backend.run_kwargs["extra_args"] == ["--effort", "high", "--max-turns", "3"]
     assert backend.run_kwargs["effort"] == "high"
+
+
+def test_interrupted_run_keeps_exit_130_when_cleanup_fails(tmp_path, capsys):
+    # An interrupt during setup, then a teardown failure: the exit code stays
+    # 130 (the CalledProcessError from stop() must not replace it), and the
+    # teardown failure is only reported.
+    class InterruptedBackend(RecordingBackend):
+        stop_quietly = Backend.stop_quietly
+
+        def setup(self, otel_port=None):
+            raise KeyboardInterrupt
+
+        def stop(self):
+            raise subprocess.CalledProcessError(1, ["openshell", "sandbox", "delete", "ci"])
+
+    backend = InterruptedBackend()
+    assert _run(_args(tmp_path, keep=False), backend, create_harness("claude-code")) == 130
+    assert "Cleanup after the interrupt failed" in capsys.readouterr().out
 
 
 def test_flag_overrides_env(tmp_path, monkeypatch):

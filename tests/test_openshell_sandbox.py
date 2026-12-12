@@ -19,8 +19,8 @@ import agentic_ci.backends.openshell as openshell_backend
 from agentic_ci import sandbox_profile as sandbox_profile_module
 from agentic_ci import toolchains
 from agentic_ci.backends import create_backend
+from agentic_ci.backends.openshell import gateway, sandbox
 from agentic_ci.backends.openshell import provider as openshell_provider
-from agentic_ci.backends.openshell import sandbox
 from agentic_ci.backends.openshell import steps as step_runner
 from agentic_ci.backends.openshell.policy import (
     BASE_POLICY,
@@ -326,6 +326,55 @@ class TestDeleteWaitsForCleanup:
             sandbox.delete()
         assert calls.call_count == 4  # the delete, then three get polls
 
+    def test_a_hung_delete_command_falls_through_to_the_wait_loop(self):
+        # The gateway's delete RPC awaits the compute driver, so a wedged
+        # driver can hang the accept stage itself; it is bounded like the
+        # polls, and a hung accept falls through to the wait loop, the
+        # single stall oracle. The record stays present, so the wait ends
+        # with the stall-family RuntimeError.
+        def run(args, **kwargs):
+            if args[2] == "delete":
+                assert kwargs.get("timeout") == sandbox._DELETE_ACCEPT_TIMEOUT_SECONDS
+                raise subprocess.TimeoutExpired(args, sandbox._DELETE_ACCEPT_TIMEOUT_SECONDS)
+            return _completed(0)  # sandbox get: cleanup still pending
+
+        with (
+            mock.patch.object(sandbox, "_run", side_effect=run) as calls,
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            pytest.raises(
+                RuntimeError,
+                match="deletion did not finish within 60s; last poll: the sandbox was"
+                " still present \\(the initial delete command also did not return"
+                " within 60s\\)",
+            ),
+        ):
+            sandbox.delete()
+        assert calls.call_count == 4  # the hung delete, then three get polls
+
+    def test_a_hung_delete_command_with_a_disappearing_record_returns_cleanly(self):
+        # A slow-but-healthy accept under load: the gateway took the
+        # deletion anyway, the record disappears, and delete() returns
+        # normally with no gateway restart.
+        gets = [
+            _completed(0),  # sandbox get: cleanup still pending
+            _completed(1, stderr=self._GONE),  # sandbox get: sandbox gone
+        ]
+
+        def run(args, **kwargs):
+            if args[2] == "delete":
+                assert kwargs.get("timeout") == sandbox._DELETE_ACCEPT_TIMEOUT_SECONDS
+                raise subprocess.TimeoutExpired(args, sandbox._DELETE_ACCEPT_TIMEOUT_SECONDS)
+            return gets.pop(0)
+
+        fake_time = _fake_time()
+        with (
+            mock.patch.object(sandbox, "_run", side_effect=run) as calls,
+            mock.patch.object(sandbox, "time", fake_time),
+        ):
+            sandbox.delete()
+        assert not gets
+        assert calls.call_count == 3
+
     def test_a_lasting_gateway_error_surfaces_in_the_timeout(self):
         def run(args, **kwargs):
             if args[2] == "delete":
@@ -339,6 +388,439 @@ class TestDeleteWaitsForCleanup:
         ):
             sandbox.delete()
         assert calls.call_count == 4  # the delete, then three get polls
+
+
+class TestReclaimStalledContainers:
+    """reclaim_stalled_containers(record_id) stops the stalled sandbox's containers by label."""
+
+    _ID = "sandbox-id-abc123"
+    _RECORD = json.dumps({"id": _ID, "name": "ci", "workspace": "default", "phase": "Deleting"})
+    _SOCKET = "/run/user/1234/podman/podman.sock"
+    _URL = f"unix://{_SOCKET}"
+    # What `openshell sandbox get` prints on stderr once the record is gone.
+    _GONE = (
+        "Error:   × code: 'Some requested entity was not found', message: \"sandbox not found\"\n"
+    ).encode()
+
+    @pytest.fixture(autouse=True)
+    def _socket(self, monkeypatch):
+        """Pin the socket the gateway's driver recorded, so every reclaim argv is deterministic."""
+        monkeypatch.setattr(gateway, "driver_socket", lambda: self._SOCKET)
+
+    @staticmethod
+    def _podman_ps(*containers):
+        # Each container is an (id, name) pair; rows are "id<tab>name".
+        return _completed(
+            0, stdout="".join(f"{cid}\t{name}\n" for cid, name in containers).encode()
+        )
+
+    @staticmethod
+    def _subcommand(args):
+        # argv is ["podman", "--url", <url>, <subcommand>, ...]
+        return args[3] if len(args) > 3 else ""
+
+    def _fake_run(self, results):
+        """A stand-in for ``sandbox._run``: ps listings, one batched rm, confirmation ps."""
+
+        def run(args, **kwargs):
+            return results.pop(0)
+
+        return run
+
+    def test_podman_url_args_use_the_recorded_socket_not_the_env(self, monkeypatch):
+        # The driver's socket was fixed when the gateway process started; a
+        # changed environment must not redirect the reclaim to another store.
+        monkeypatch.setenv("OPENSHELL_PODMAN_SOCKET", "/var/run/env.sock")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/4242")
+        monkeypatch.setenv("CONTAINER_CONNECTION", "remote-store")
+        monkeypatch.setattr(gateway, "driver_socket", lambda: self._SOCKET)
+        assert sandbox._podman_url_args() == ["--url", self._URL]
+
+    def test_podman_url_args_fail_closed_without_a_recorded_socket(self, monkeypatch):
+        # The env vars are deliberately set to lure a fall-back to the live
+        # environment; without the gateway's record the reclaim must refuse.
+        monkeypatch.setenv("OPENSHELL_PODMAN_SOCKET", "/var/run/env.sock")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/4242")
+        monkeypatch.setattr(gateway, "driver_socket", lambda: None)
+        with pytest.raises(RuntimeError, match="could not determine the podman store"):
+            sandbox._podman_url_args()
+
+    def test_podman_url_args_percent_encode_a_path_the_cli_would_decode(self, monkeypatch):
+        # The compute driver dials the recorded path literally, while the
+        # podman CLI decodes URL escapes in --url, so a raw path with %xx (or
+        # a space) must be encoded to reach the driver's socket.
+        monkeypatch.setattr(gateway, "driver_socket", lambda: "/tmp/pod%2Fx sock")
+        assert sandbox._podman_url_args() == ["--url", "unix:///tmp/pod%252Fx%20sock"]
+
+    def test_a_missing_recorded_socket_fails_every_podman_call_closed(self, monkeypatch):
+        # Every podman call in the reclaim path goes through
+        # _podman_url_args(); a missing record must fail all of them before a
+        # podman process is spawned, and the env vars are not consulted.
+        monkeypatch.setenv("OPENSHELL_PODMAN_SOCKET", "/var/run/env.sock")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/4242")
+        monkeypatch.setattr(gateway, "driver_socket", lambda: None)
+        with mock.patch.object(sandbox, "_run", side_effect=AssertionError("podman was called")):
+            with pytest.raises(RuntimeError, match="could not determine the podman store"):
+                sandbox._labeled_containers("sandbox-id-record")
+            with pytest.raises(RuntimeError, match="could not determine the podman store"):
+                sandbox.reclaim_stalled_containers("sandbox-id-record")
+
+    def test_sandbox_id_returns_the_id(self):
+        with mock.patch.object(
+            sandbox, "_run", return_value=_completed(0, stdout=self._RECORD.encode())
+        ) as run:
+            assert sandbox.sandbox_id() == self._ID
+        args, kwargs = run.call_args
+        assert args[0] == ["openshell", "sandbox", "get", "ci", "-o", "json"]
+        assert kwargs.get("capture_output")
+        assert kwargs.get("timeout") == sandbox._RECLAIM_GET_TIMEOUT_SECONDS
+
+    def test_sandbox_id_raises_on_a_nonzero_exit(self):
+        with mock.patch.object(
+            sandbox, "_run", return_value=_completed(1, stderr=b"Error: gateway down\n")
+        ):
+            with pytest.raises(RuntimeError, match="could not read the OpenShell sandbox record"):
+                sandbox.sandbox_id()
+
+    def test_sandbox_id_returns_none_when_the_record_is_gone(self):
+        with mock.patch.object(sandbox, "_run", return_value=_completed(1, stderr=self._GONE)):
+            assert sandbox.sandbox_id() is None
+
+    def test_sandbox_id_raises_on_a_timeout(self):
+        expired = subprocess.TimeoutExpired(["openshell"], sandbox._RECLAIM_GET_TIMEOUT_SECONDS)
+        with mock.patch.object(sandbox, "_run", side_effect=expired):
+            with pytest.raises(RuntimeError, match="could not read the OpenShell sandbox record"):
+                sandbox.sandbox_id()
+
+    def test_sandbox_id_raises_when_the_openshell_cli_is_missing(self):
+        with mock.patch.object(sandbox, "_run", side_effect=FileNotFoundError("openshell")):
+            with pytest.raises(RuntimeError, match="openshell CLI is not installed or not on PATH"):
+                sandbox.sandbox_id()
+
+    def test_sandbox_id_raises_on_malformed_json(self):
+        with mock.patch.object(sandbox, "_run", return_value=_completed(0, stdout=b"not json {")):
+            with pytest.raises(RuntimeError, match="could not read the OpenShell sandbox record"):
+                sandbox.sandbox_id()
+
+    @pytest.mark.parametrize(
+        "record",
+        [
+            json.dumps({"name": "ci", "workspace": "default", "phase": "Deleting"}),
+            json.dumps({"id": "", "name": "ci"}),
+            json.dumps({"id": 123, "name": "ci"}),
+            json.dumps(["not-a-dict"]),
+        ],
+    )
+    def test_sandbox_id_raises_on_a_record_without_an_id(self, record):
+        with mock.patch.object(sandbox, "_run", return_value=_completed(0, stdout=record.encode())):
+            with pytest.raises(RuntimeError, match="could not read the OpenShell sandbox record"):
+                sandbox.sandbox_id()
+
+    def test_record_returns_the_parsed_record(self):
+        with mock.patch.object(
+            sandbox, "_run", return_value=_completed(0, stdout=self._RECORD.encode())
+        ) as run:
+            record = sandbox.record()
+        assert record == json.loads(self._RECORD)
+        args, kwargs = run.call_args
+        assert args[0] == ["openshell", "sandbox", "get", "ci", "-o", "json"]
+        assert kwargs.get("capture_output")
+        assert kwargs.get("timeout") == sandbox._RECLAIM_GET_TIMEOUT_SECONDS
+
+    def test_reclaim_targets_the_captured_id_and_never_re_gets_the_record(self):
+        # A concurrent process can recreate a sandbox named 'ci' at any time
+        # during the delete wait; the reclaim must run against the id the
+        # caller captured before the deletion, with no name lookup of its
+        # own.
+        results = [
+            self._podman_ps(("id-one", "abc-one")),  # ps listing
+            _completed(0),  # batched rm -f
+            _completed(0, stdout=""),  # confirmation ps
+        ]
+        with mock.patch.object(sandbox, "_run", side_effect=self._fake_run(results)) as run:
+            assert sandbox.reclaim_stalled_containers(self._ID) == ["abc-one"]
+        argvs = [call.args[0] for call in run.call_args_list]
+        assert not any(argv[0] == "openshell" for argv in argvs)
+        filter_arg = f"label={sandbox._SANDBOX_ID_LABEL}={self._ID}"
+        assert argvs[0][argvs[0].index("--filter") + 1] == filter_arg
+
+    def test_reclaim_removes_labeled_containers_and_verifies_the_label_is_gone(self):
+        results = [
+            self._podman_ps(("id-one", "abc-one"), ("id-two", "abc-two")),  # ps listing
+            _completed(0),  # one batched rm -f for both ids
+            _completed(0, stdout=""),  # ps: empty
+        ]
+        with mock.patch.object(sandbox, "_run", side_effect=self._fake_run(results)) as run:
+            assert sandbox.reclaim_stalled_containers(self._ID) == ["abc-one", "abc-two"]
+        calls = run.call_args_list
+        assert all(call.args[0][0] == "podman" for call in calls)
+        filter_arg = f"label={sandbox._SANDBOX_ID_LABEL}={self._ID}"
+        for call in (calls[0], calls[2]):
+            args, kwargs = call
+            assert args[0] == [
+                "podman",
+                "--url",
+                self._URL,
+                "ps",
+                "-a",
+                "--no-trunc",
+                "--filter",
+                filter_arg,
+                "--format",
+                "{{.ID}}\t{{.Names}}",
+            ]
+            # The label goes as one argv element, never through a shell.
+            assert "shell" not in kwargs
+            assert kwargs.get("capture_output")
+            assert kwargs.get("timeout") == sandbox._RECLAIM_PODMAN_TIMEOUT_SECONDS
+        # One batched rm -f carries every id; names are only for humans.
+        rm_calls = [call for call in calls if self._subcommand(call.args[0]) == "rm"]
+        assert len(rm_calls) == 1
+        assert rm_calls[0].args[0] == ["podman", "--url", self._URL, "rm", "-f", "id-one", "id-two"]
+        assert rm_calls[0].kwargs.get("capture_output")
+        assert rm_calls[0].kwargs.get("timeout") == sandbox._RECLAIM_PODMAN_TIMEOUT_SECONDS
+        assert not results
+
+    def test_every_podman_argv_in_the_reclaim_path_pins_the_socket(self):
+        results = [
+            self._podman_ps(("id-one", "abc-one")),  # ps listing
+            _completed(0),  # batched rm -f
+            _completed(0, stdout=""),  # confirmation ps
+        ]
+        with mock.patch.object(sandbox, "_run", side_effect=self._fake_run(results)) as run:
+            sandbox.reclaim_stalled_containers(self._ID)
+        podman_argvs = [call.args[0] for call in run.call_args_list if call.args[0][0] == "podman"]
+        assert [self._subcommand(args) for args in podman_argvs] == ["ps", "rm", "ps"]
+        for args in podman_argvs:
+            assert args[1:3] == ["--url", self._URL]
+
+    @pytest.mark.parametrize("row", [b"abc-one\n", b"id-one\textra\textra\n", b"\tabc-one\n"])
+    def test_reclaim_raises_when_the_ps_listing_prints_a_malformed_row(self, row):
+        results = [
+            _completed(0, stdout=row),  # ps: not <id><tab><name>
+        ]
+        with mock.patch.object(sandbox, "_run", side_effect=self._fake_run(results)):
+            with pytest.raises(RuntimeError, match="could not list the containers"):
+                sandbox.reclaim_stalled_containers(self._ID)
+
+    def test_reclaim_with_no_labeled_containers_returns_empty(self):
+        results = [
+            _completed(0, stdout=""),  # ps: nothing
+            _completed(0, stdout=""),  # ps: confirmation still nothing
+        ]
+        with mock.patch.object(sandbox, "_run", side_effect=self._fake_run(results)) as run:
+            assert sandbox.reclaim_stalled_containers(self._ID) == []
+            assert run.call_count == 2
+
+    def test_reclaim_raises_naming_the_survivors_when_the_removal_fails(self):
+        results = [
+            self._podman_ps(("id-one", "abc-one")),  # ps: one leftover
+            _completed(1, stderr=b"Error: cannot stop container\n"),  # rm -f: advisory failure
+            self._podman_ps(("id-one", "abc-one")),  # confirmation: abc-one survived
+        ]
+        with mock.patch.object(sandbox, "_run", side_effect=self._fake_run(results)):
+            with pytest.raises(RuntimeError, match="still present after removal: abc-one"):
+                sandbox.reclaim_stalled_containers(self._ID)
+
+    def test_reclaim_succeeds_when_a_container_vanishes_before_the_removal(self):
+        # The stalled cleanup can finish a container late, between the
+        # listing and the rm: podman rm -f errors on the missing name,
+        # which is not a cleanup failure.
+        results = [
+            self._podman_ps(("id-one", "abc-one")),  # ps: one leftover
+            _completed(1, stderr=b"Error: no such container\n"),  # rm -f on the gone id
+            _completed(0, stdout=""),  # confirmation: nothing remains
+        ]
+        with mock.patch.object(sandbox, "_run", side_effect=self._fake_run(results)):
+            assert sandbox.reclaim_stalled_containers(self._ID) == ["abc-one"]
+
+    def test_reclaim_succeeds_when_the_removal_times_out_and_nothing_remains(self):
+        ps_results = [self._podman_ps(("id-one", "abc-one")), _completed(0, stdout="")]
+
+        def run(args, **kwargs):
+            if self._subcommand(args) == "rm":
+                raise subprocess.TimeoutExpired(args, sandbox._RECLAIM_PODMAN_TIMEOUT_SECONDS)
+            return ps_results.pop(0)
+
+        with mock.patch.object(sandbox, "_run", side_effect=run):
+            assert sandbox.reclaim_stalled_containers(self._ID) == ["abc-one"]
+
+    def test_reclaim_raises_naming_the_survivors_when_the_removal_times_out(self):
+        ps_results = [
+            self._podman_ps(("id-one", "abc-one")),
+            self._podman_ps(("id-one", "abc-one")),
+        ]
+
+        def run(args, **kwargs):
+            if self._subcommand(args) == "rm":
+                raise subprocess.TimeoutExpired(args, sandbox._RECLAIM_PODMAN_TIMEOUT_SECONDS)
+            return ps_results.pop(0)
+
+        with mock.patch.object(sandbox, "_run", side_effect=run):
+            with pytest.raises(RuntimeError, match="still present after removal: abc-one"):
+                sandbox.reclaim_stalled_containers(self._ID)
+
+    def test_reclaim_succeeds_when_podman_disappears_during_removal_and_nothing_remains(self):
+        ps_results = [self._podman_ps(("id-one", "abc-one")), _completed(0, stdout="")]
+
+        def run(args, **kwargs):
+            if self._subcommand(args) == "rm":
+                raise FileNotFoundError("podman")
+            return ps_results.pop(0)
+
+        with mock.patch.object(sandbox, "_run", side_effect=run):
+            assert sandbox.reclaim_stalled_containers(self._ID) == ["abc-one"]
+
+    def test_reclaim_raises_naming_the_survivors_when_podman_disappears_during_removal(self):
+        ps_results = [
+            self._podman_ps(("id-one", "abc-one")),
+            self._podman_ps(("id-one", "abc-one")),
+        ]
+
+        def run(args, **kwargs):
+            if self._subcommand(args) == "rm":
+                raise FileNotFoundError("podman")
+            return ps_results.pop(0)
+
+        with mock.patch.object(sandbox, "_run", side_effect=run):
+            with pytest.raises(RuntimeError, match="still present after removal: abc-one"):
+                sandbox.reclaim_stalled_containers(self._ID)
+
+    def test_reclaim_succeeds_when_the_removal_spawn_is_denied_and_nothing_remains(self):
+        # A spawn-level OSError other than FileNotFoundError (EAGAIN, a
+        # PermissionError) is advisory for the same reason a nonzero exit
+        # is: the confirmation re-list decides.
+        ps_results = [self._podman_ps(("id-one", "abc-one")), _completed(0, stdout="")]
+
+        def run(args, **kwargs):
+            if self._subcommand(args) == "rm":
+                raise PermissionError("spawn denied")
+            return ps_results.pop(0)
+
+        with mock.patch.object(sandbox, "_run", side_effect=run):
+            assert sandbox.reclaim_stalled_containers(self._ID) == ["abc-one"]
+
+    def test_reclaim_raises_naming_the_survivors_when_the_removal_spawn_is_denied(self):
+        ps_results = [
+            self._podman_ps(("id-one", "abc-one")),
+            self._podman_ps(("id-one", "abc-one")),
+        ]
+
+        def run(args, **kwargs):
+            if self._subcommand(args) == "rm":
+                raise PermissionError("spawn denied")
+            return ps_results.pop(0)
+
+        with mock.patch.object(sandbox, "_run", side_effect=run):
+            with pytest.raises(RuntimeError, match="still present after removal: abc-one"):
+                sandbox.reclaim_stalled_containers(self._ID)
+
+    def test_reclaim_raises_when_a_container_remains_after_removal(self):
+        results = [
+            self._podman_ps(("id-one", "abc-one"), ("id-two", "abc-two")),  # ps: two leftovers
+            _completed(0),  # one batched rm -f for both ids
+            self._podman_ps(("id-two", "abc-two")),  # ps: abc-two survived
+        ]
+        with mock.patch.object(sandbox, "_run", side_effect=self._fake_run(results)):
+            with pytest.raises(RuntimeError, match="abc-two"):
+                sandbox.reclaim_stalled_containers(self._ID)
+
+    def test_reclaim_raises_when_the_ps_listing_fails(self):
+        # A persistent nonzero ps exit is retried _RECLAIM_RETRY_ATTEMPTS
+        # times before it fails the reclaim.
+        results = [
+            _completed(125, stderr=b"Error: podman socket unavailable\n"),  # ps, attempt 1
+            _completed(125, stderr=b"Error: podman socket unavailable\n"),  # ps, attempt 2
+            _completed(125, stderr=b"Error: podman socket unavailable\n"),  # ps, attempt 3
+        ]
+        with (
+            mock.patch.object(sandbox, "_run", side_effect=self._fake_run(results)) as run,
+            mock.patch.object(sandbox, "time", _fake_time()),
+        ):
+            with pytest.raises(RuntimeError, match="could not list the containers"):
+                sandbox.reclaim_stalled_containers(self._ID)
+        ps_calls = [call for call in run.call_args_list if self._subcommand(call.args[0]) == "ps"]
+        assert len(ps_calls) == sandbox._RECLAIM_RETRY_ATTEMPTS
+
+    def test_reclaim_retries_a_transient_ps_failure_and_proceeds(self):
+        ps_results = iter(
+            [
+                _completed(125, stderr=b"Error: podman socket unavailable\n"),  # ps, attempt 1
+                self._podman_ps(("id-one", "abc-one")),  # ps, attempt 2: recovered
+                _completed(0, stdout=""),  # confirmation ps
+            ]
+        )
+
+        def run(args, **kwargs):
+            if args[0] == "podman" and self._subcommand(args) == "ps":
+                return next(ps_results)
+            return _completed(0)  # rm
+
+        with (
+            mock.patch.object(sandbox, "_run", side_effect=run) as run_mock,
+            mock.patch.object(sandbox, "time", _fake_time()),
+        ):
+            assert sandbox.reclaim_stalled_containers(self._ID) == ["abc-one"]
+        assert run_mock.call_count == 4  # two ps attempts, rm, confirmation ps
+        ps_calls = [
+            call for call in run_mock.call_args_list if self._subcommand(call.args[0]) == "ps"
+        ]
+        assert len(ps_calls) == 3
+
+    def test_reclaim_raises_when_podman_is_missing(self):
+        def run(args, **kwargs):
+            raise FileNotFoundError("podman")
+
+        with mock.patch.object(sandbox, "_run", side_effect=run):
+            with pytest.raises(RuntimeError, match="could not list the containers"):
+                sandbox.reclaim_stalled_containers(self._ID)
+
+    def test_reclaim_raises_when_the_ps_listing_times_out(self):
+        def run(args, **kwargs):
+            raise subprocess.TimeoutExpired(args, sandbox._RECLAIM_PODMAN_TIMEOUT_SECONDS)
+
+        with mock.patch.object(sandbox, "_run", side_effect=run):
+            with pytest.raises(RuntimeError, match="podman ps timed out after 60s"):
+                sandbox.reclaim_stalled_containers(self._ID)
+
+
+class TestRecordAccessors:
+    """record_id() and record_is_deleting() are the lenient accessors for the CLI record."""
+
+    def test_record_id_returns_the_id(self):
+        assert sandbox.record_id({"id": "sandbox-id-abc123", "phase": "Deleting"}) == (
+            "sandbox-id-abc123"
+        )
+
+    def test_record_id_keeps_a_padded_id_verbatim(self):
+        assert sandbox.record_id({"id": " abc "}) == " abc "
+
+    def test_record_id_returns_none_for_a_none_record(self):
+        assert sandbox.record_id(None) is None
+
+    def test_record_id_returns_none_when_the_id_is_missing(self):
+        assert sandbox.record_id({"name": "ci", "phase": "Ready"}) is None
+
+    @pytest.mark.parametrize("rid", ["", "   "])
+    def test_record_id_returns_none_for_an_empty_or_blank_id(self, rid):
+        assert sandbox.record_id({"id": rid}) is None
+
+    @pytest.mark.parametrize("rid", [123, 0, ["id"], {"raw": "id"}, None])
+    def test_record_id_returns_none_for_a_non_string_id(self, rid):
+        assert sandbox.record_id({"id": rid}) is None
+
+    def test_record_is_deleting_true_for_a_deleting_record(self):
+        assert sandbox.record_is_deleting({"id": "x", "phase": "Deleting"}) is True
+
+    @pytest.mark.parametrize("phase", ["Ready", "Creating", "deleting", "", None])
+    def test_record_is_deleting_false_for_another_phase(self, phase):
+        assert sandbox.record_is_deleting({"id": "x", "phase": phase}) is False
+
+    def test_record_is_deleting_false_when_the_phase_is_missing(self):
+        assert sandbox.record_is_deleting({"id": "x"}) is False
+
+    def test_record_is_deleting_false_for_a_none_record(self):
+        assert sandbox.record_is_deleting(None) is False
 
 
 def test_apply_policy_allows_hummingbird_binary_aliases():
@@ -530,6 +1012,16 @@ class TestSandboxProfileResources:
             mock.patch(f"{openshell}.sandbox.create") as create,
             mock.patch(f"{openshell}.sandbox.delete") as delete,
             mock.patch(f"{openshell}.sandbox.upload"),
+            # A present, Ready-phase record: reuse proceeds as before.
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                return_value={
+                    "id": "ready-record",
+                    "name": "ci",
+                    "workspace": "default",
+                    "phase": "Ready",
+                },
+            ),
             mock.patch(f"{openshell}._load_sandbox_identity", return_value=identity),
             _phase_steps(),
             mock.patch(f"{openshell}.log.info") as logged,
@@ -1432,6 +1924,11 @@ class TestSetEgressPhase:
 
 
 class TestSandboxIdentityProfileHash:
+    # The id the pre-delete capture returns; the reclaim receives it verbatim.
+    _CAPTURED_ID = "captured-sandbox-id-01"
+    # The record the harness returns by default: present, and not mid-deletion.
+    _READY_RECORD = {"id": _CAPTURED_ID, "name": "ci", "workspace": "default", "phase": "Ready"}
+
     def test_identity_without_a_profile_is_unchanged(self):
         assert openshell_backend._sandbox_identity("Codex", "img", "openai") == {
             "auth_mode": "openai",
@@ -1452,7 +1949,18 @@ class TestSandboxIdentityProfileHash:
             "profile_hash": profile_hash(profile),
         }
 
-    def _setup(self, backend, tmp_path, monkeypatch, *, exists, saved, configure=None):
+    def _setup(
+        self,
+        backend,
+        tmp_path,
+        monkeypatch,
+        *,
+        exists,
+        saved,
+        configure=None,
+        is_running=True,
+        config_current=True,
+    ):
         state = tmp_path / "state.json"
         monkeypatch.setenv("AGENTIC_CI_OPENSHELL_STATE", str(state))
         if saved is not None:
@@ -1463,10 +1971,19 @@ class TestSandboxIdentityProfileHash:
         openshell = "agentic_ci.backends.openshell"
         with (
             mock.patch(f"{openshell}.provider") as provider,
-            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True) as gateway_is_running,
+            mock.patch(f"{openshell}.gateway.config_is_current", return_value=config_current),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(f"{openshell}.gateway.start") as gateway_start,
             mock.patch(f"{openshell}.sandbox.exists", return_value=exists),
             mock.patch(f"{openshell}.sandbox.create") as create,
             mock.patch(f"{openshell}.sandbox.delete") as delete,
+            mock.patch(
+                f"{openshell}.sandbox.record", return_value=dict(self._READY_RECORD)
+            ) as record,
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers", return_value=[]
+            ) as reclaim,
             mock.patch(f"{openshell}.sandbox.upload"),
             _phase_steps() as steps,
             mock.patch.object(backend, "_run_setup_steps") as setup_steps,
@@ -1476,12 +1993,28 @@ class TestSandboxIdentityProfileHash:
         ):
             steps.attach_mock(setup_steps, "run_setup_steps")
             steps.attach_mock(create, "create")
+            steps.attach_mock(delete, "delete")
+            steps.attach_mock(record, "record")
+            steps.attach_mock(reclaim, "reclaim")
+            steps.attach_mock(gateway_stop, "gateway_stop")
+            steps.attach_mock(gateway_start, "gateway_start")
+            # Stashed here (not after the with-block) so recovery-path tests
+            # can assert on them even when setup() raises.
+            self.steps = steps
+            self.gateway_stop = gateway_stop
+            self.gateway_start = gateway_start
+            self.record = record
+            self.provider = provider
             provider.provider_exists.return_value = exists
             provider.auth_mode.return_value = "openai"
             provider.requires_provider.return_value = True
             provider.credential_fingerprint.return_value = None
             provider.ensure_auth_mode_profile.return_value = False
             provider.provider_env_vars.side_effect = openshell_provider.provider_env_vars
+            if isinstance(is_running, list):
+                gateway_is_running.side_effect = is_running
+            else:
+                gateway_is_running.return_value = is_running
             if configure is not None:
                 configure(steps)
             backend.setup()
@@ -1510,6 +2043,8 @@ class TestSandboxIdentityProfileHash:
         create, delete, _ = self._setup(backend, tmp_path, monkeypatch, exists=True, saved=saved)
         delete.assert_called_once_with()
         create.assert_called_once()
+        self.gateway_stop.assert_not_called()
+        self.gateway_start.assert_not_called()
 
     def test_the_same_profile_reuses_the_sandbox(self, tmp_path, monkeypatch):
         profile = SandboxProfile(egress=("npm",))
@@ -1522,6 +2057,7 @@ class TestSandboxIdentityProfileHash:
         # shim's rules live (or the agent's parked), its processes running or
         # the provider detached for the next agent.
         assert self.steps.mock_calls == [
+            mock.call.record(),
             mock.call.stop_leftover_processes(MAIN, "agent"),
             mock.call.apply_phase_policy("agent", []),
             mock.call.attach_provider("agent"),
@@ -1599,7 +2135,8 @@ class TestSandboxIdentityProfileHash:
         create, delete, _ = self._setup(backend, tmp_path, monkeypatch, exists=True, saved=saved)
         delete.assert_not_called()
         create.assert_not_called()
-        assert self.steps.mock_calls == []
+        # The record read at the top of the reuse decision; nothing else.
+        assert self.steps.mock_calls == [mock.call.record()]
 
     def test_a_new_sandbox_needs_no_phase_switch(self, tmp_path, monkeypatch):
         backend = create_backend(
@@ -1619,6 +2156,1952 @@ class TestSandboxIdentityProfileHash:
         create, delete, _ = self._setup(backend, tmp_path, monkeypatch, exists=True, saved=saved)
         delete.assert_called_once_with()
         create.assert_called_once()
+
+    _STALL = (
+        "sandbox ci deletion did not finish within 60s; last poll: the sandbox was still present"
+    )
+
+    def _stalled_recreation(self, tmp_path, monkeypatch, delete_error):
+        """A profile recreation whose sandbox.delete raises *delete_error*."""
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+
+        def configure(steps):
+            steps.delete.side_effect = delete_error
+
+        return self._setup(
+            backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure
+        )
+
+    def test_a_stalled_sandbox_deletion_restarts_the_gateway_and_continues(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Reproduces the E2E flake: the recreation path's sandbox.delete
+        # raises because OpenShell's background cleanup wedged. setup() must
+        # recover instead of aborting.
+        create, delete, state = self._stalled_recreation(
+            tmp_path, monkeypatch, RuntimeError(self._STALL)
+        )
+        delete.assert_called_once_with()
+        self.steps.record.assert_called_once_with()
+        self.steps.reclaim.assert_called_once_with(self._CAPTURED_ID)
+        self.gateway_stop.assert_called_once_with()
+        self.gateway_start.assert_called_once_with()
+        create.assert_called_once()
+        names = [c[0] for c in self.steps.mock_calls]
+        assert names.index("record") < names.index("delete")
+        assert names.index("delete") < names.index("reclaim")
+        assert names.index("reclaim") < names.index("gateway_stop")
+        assert names.index("gateway_stop") < names.index("gateway_start")
+        assert names.index("gateway_start") < names.index("create")
+        saved = json.loads(state.read_text())
+        assert saved["profile_hash"] == profile_hash(SandboxProfile(egress=("npm", "goproxy")))
+        assert saved["main_process"] == MAIN.to_record()
+        logged = capsys.readouterr().out
+        assert "Sandbox deletion did not finish" in logged
+        assert "The stalled sandbox left no containers behind." in logged
+        assert "Restarting OpenShell gateway after a stalled sandbox deletion" in logged
+
+    def test_a_record_gone_before_the_delete_skips_the_reclaim_machinery(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R12-3: the bounded read reported not-found before the delete ran
+        # (a background deletion finished after the exists() probe): the
+        # deletion already finished, so there is nothing to delete or
+        # reclaim. The recreation proceeds directly to provider handling
+        # and a fresh create, and the gateway is not restarted.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+
+        def configure(steps):
+            backend.harness.auth_mode_for_env.return_value = "anthropic"
+            steps.record.return_value = None  # the record is gone
+
+        self._setup(backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure)
+        self.steps.delete.assert_not_called()
+        self.steps.reclaim.assert_not_called()
+        self.gateway_stop.assert_not_called()
+        self.gateway_start.assert_not_called()
+        self.steps.create.assert_called_once()
+        # The provider record still belongs to the running gateway, so the
+        # auth-mode change still deletes it.
+        self.provider.delete.assert_called_once()
+        self.provider.setup.assert_called_once()
+        assert self.provider.setup.call_args.kwargs["auth_mode"] == "anthropic"
+        logged = capsys.readouterr().out
+        assert "Restarting OpenShell gateway after a stalled sandbox deletion" not in logged
+
+    def test_a_replacement_recreated_during_the_wait_is_never_reclaimed(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # A concurrent process can recreate a sandbox named 'ci' at any time
+        # during the delete wait. The reclaim receives the id captured
+        # before the delete and nothing else: the record is never re-read by
+        # name, so the replacement's containers cannot be killed.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+
+        def configure(steps):
+            steps.delete.side_effect = RuntimeError(self._STALL)
+
+        self._setup(backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure)
+        # The record is read exactly once: at the top of the recreation branch.
+        self.steps.record.assert_called_once_with()
+        self.steps.reclaim.assert_called_once_with(self._CAPTURED_ID)
+        assert self.steps.reclaim.call_args.args == (self._CAPTURED_ID,)
+
+    def test_a_stall_with_a_failed_capture_fails_closed(self, tmp_path, monkeypatch, capsys):
+        # The capture failed before the delete, so the cleanup cannot be
+        # confirmed and no container can be attributed to the stalled
+        # sandbox: fail setup with no gateway restart and no new sandbox.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+
+        def configure(steps):
+            steps.record.side_effect = RuntimeError(
+                "could not read the OpenShell sandbox record for sandbox ci"
+            )
+            steps.delete.side_effect = RuntimeError(self._STALL)
+
+        with pytest.raises(RuntimeError, match="could not be captured"):
+            self._setup(
+                backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure
+            )
+        # The pre-delete flow proceeded despite the capture failure...
+        self.steps.delete.assert_called_once_with()
+        # ...but the stalled cleanup aborts without touching anything.
+        self.steps.reclaim.assert_not_called()
+        self.gateway_stop.assert_not_called()
+        self.gateway_start.assert_not_called()
+        self.steps.create.assert_not_called()
+        self.provider.setup.assert_not_called()
+        logged = capsys.readouterr().out
+        assert "WARNING: could not read the existing sandbox record" in logged
+
+    def test_a_stall_with_a_permission_error_capture_fails_closed(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # A spawn-level OSError (PermissionError, EAGAIN, ENOMEM) from the id
+        # capture is a capture failure like any other: the delete proceeds,
+        # and on the stall setup fails closed exactly like the tolerated
+        # RuntimeError capture.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+
+        def configure(steps):
+            steps.record.side_effect = PermissionError("spawn denied")
+            steps.delete.side_effect = RuntimeError(self._STALL)
+
+        with pytest.raises(RuntimeError, match="could not be captured"):
+            self._setup(
+                backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure
+            )
+        # The pre-delete flow proceeded despite the capture failure...
+        self.steps.delete.assert_called_once_with()
+        # ...but the stalled cleanup aborts without touching anything.
+        self.steps.reclaim.assert_not_called()
+        self.gateway_stop.assert_not_called()
+        self.gateway_start.assert_not_called()
+        self.steps.create.assert_not_called()
+        self.provider.setup.assert_not_called()
+        logged = capsys.readouterr().out
+        assert "WARNING: could not read the existing sandbox record" in logged
+
+    def test_a_stall_with_a_missing_id_preserves_the_gateway_through_the_backstop(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # A stall whose record carries no id fails closed: the flag must be
+        # recorded before the raise, so the automatic best-effort stop() at
+        # the end of the run retries the delete and reclaim instead of
+        # tearing the wedged record away. The backstop's own tolerant record
+        # read can succeed where the first failed.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+        wedged_no_id = {"name": "ci", "workspace": "default", "phase": "Deleting"}
+
+        def configure(steps):
+            steps.record.return_value = dict(wedged_no_id)  # no id to attribute
+            steps.delete.side_effect = RuntimeError(self._STALL)
+
+        with pytest.raises(RuntimeError, match="could not be captured"):
+            self._setup(
+                backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure
+            )
+        assert backend._gateway_preserved_for_reclaim is True
+        self.gateway_stop.assert_not_called()
+        capsys.readouterr()
+
+        # The backstop: the record read succeeds this time and the reclaim
+        # fails like the first one, so the gateway must stay up.
+        wedged = {
+            "id": self._CAPTURED_ID,
+            "name": "ci",
+            "workspace": "default",
+            "phase": "Deleting",
+        }
+        openshell = "agentic_ci.backends.openshell"
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.record", return_value=dict(wedged)),
+            mock.patch(f"{openshell}.sandbox.delete", side_effect=RuntimeError(self._STALL)),
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers",
+                side_effect=RuntimeError(
+                    "could not reclaim the stalled sandbox's containers: still present"
+                ),
+            ) as reclaim,
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+        ):
+            backend.stop()
+
+        reclaim.assert_called_once_with(self._CAPTURED_ID)
+        gateway_stop.assert_not_called()
+        assert backend._gateway_preserved_for_reclaim is True
+
+    def test_a_stall_with_a_failing_reclaim_preserves_the_gateway_through_the_backstop(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Same fail-closed raise, this time from the reclaim: the flag must
+        # be recorded when the reclaim raises, not only on the success path.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+
+        def configure(steps):
+            steps.delete.side_effect = RuntimeError(self._STALL)
+            steps.reclaim.side_effect = RuntimeError(
+                "could not reclaim the stalled sandbox's containers: still present"
+            )
+
+        with pytest.raises(RuntimeError, match="could not reclaim"):
+            self._setup(
+                backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure
+            )
+        assert backend._gateway_preserved_for_reclaim is True
+        self.gateway_stop.assert_not_called()
+        capsys.readouterr()
+
+        wedged = {
+            "id": self._CAPTURED_ID,
+            "name": "ci",
+            "workspace": "default",
+            "phase": "Deleting",
+        }
+        openshell = "agentic_ci.backends.openshell"
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.record", return_value=dict(wedged)),
+            mock.patch(f"{openshell}.sandbox.delete", side_effect=RuntimeError(self._STALL)),
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers",
+                side_effect=RuntimeError(
+                    "could not reclaim the stalled sandbox's containers: still present"
+                ),
+            ) as reclaim,
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+        ):
+            backend.stop()
+
+        reclaim.assert_called_once_with(self._CAPTURED_ID)
+        gateway_stop.assert_not_called()
+        assert backend._gateway_preserved_for_reclaim is True
+
+    def test_an_interrupted_reclaim_preserves_the_gateway_through_the_backstop(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # The skill session's backstop catches BaseException from setup() and
+        # then calls stop(), so a KeyboardInterrupt during the reclaim is a
+        # supported path: the flag is set BEFORE the call, so the flag
+        # survives the interrupt and the backstop retries instead of tearing
+        # the record away.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+
+        def configure(steps):
+            steps.delete.side_effect = RuntimeError(self._STALL)
+            steps.reclaim.side_effect = KeyboardInterrupt()
+
+        with pytest.raises(KeyboardInterrupt):
+            self._setup(
+                backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure
+            )
+        assert backend._gateway_preserved_for_reclaim is True
+        self.gateway_stop.assert_not_called()
+        capsys.readouterr()
+
+        wedged = {
+            "id": self._CAPTURED_ID,
+            "name": "ci",
+            "workspace": "default",
+            "phase": "Deleting",
+        }
+        openshell = "agentic_ci.backends.openshell"
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.record", return_value=dict(wedged)),
+            mock.patch(f"{openshell}.sandbox.delete", side_effect=RuntimeError(self._STALL)),
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers",
+                side_effect=RuntimeError(
+                    "could not reclaim the stalled sandbox's containers: still present"
+                ),
+            ),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+        ):
+            backend.stop()
+
+        gateway_stop.assert_not_called()
+        assert backend._gateway_preserved_for_reclaim is True
+
+    def test_a_reclaimed_success_leaves_the_flag_cleared_and_the_backstop_tears_down(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # The reclaimed-success flow is unchanged: no preserve is recorded,
+        # and the end-of-run backstop tears the gateway down normally.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+
+        def configure(steps):
+            steps.delete.side_effect = RuntimeError(self._STALL)
+            steps.reclaim.return_value = ["openshell-ci-wedged"]
+
+        self._setup(backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure)
+        assert backend._gateway_preserved_for_reclaim is False
+        self.gateway_stop.assert_called_once_with()
+        self.gateway_start.assert_called_once_with()
+        capsys.readouterr()
+
+        wedged = {
+            "id": self._CAPTURED_ID,
+            "name": "ci",
+            "workspace": "default",
+            "phase": "Deleting",
+        }
+        openshell = "agentic_ci.backends.openshell"
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=True),
+            mock.patch(f"{openshell}.sandbox.record", return_value=dict(wedged)),
+            mock.patch(f"{openshell}.sandbox.delete") as delete_mock,
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+        ):
+            backend.stop()
+
+        delete_mock.assert_called_once_with()
+        gateway_stop.assert_called_once_with()
+        assert backend._gateway_preserved_for_reclaim is False
+
+    def test_a_preserved_flag_is_confirmed_before_the_run_continues(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R19-1: on a retry, setup() confirms the pending preserve first:
+        # the strict confirmation finds the delete stalled, the reclaim
+        # succeeds, the flag is cleared, and setup proceeds to a new
+        # sandbox. gateway.start is called only in the normal flow, never
+        # by the confirmation itself.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+        backend._gateway_preserved_for_reclaim = True
+
+        def configure(steps):
+            # The confirmation's stop() takes the stall; the recreation's
+            # delete after the confirmation succeeds.
+            steps.delete.side_effect = [RuntimeError(self._STALL), None]
+            steps.reclaim.return_value = ["openshell-ci-wedged"]
+
+        self._setup(
+            backend,
+            tmp_path,
+            monkeypatch,
+            exists=True,
+            saved=saved,
+            configure=configure,
+            is_running=[True, False, False],
+        )
+        assert backend._gateway_preserved_for_reclaim is False
+        self.steps.reclaim.assert_called_once_with(self._CAPTURED_ID)
+        self.gateway_stop.assert_called_once_with()
+        self.gateway_start.assert_called_once_with()
+        self.steps.create.assert_called_once()
+        out = capsys.readouterr().out
+        assert "confirming before this run" in out
+
+    def test_a_preserved_flag_with_a_failing_reclaim_aborts_and_keeps_the_gateway(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R19-1: on a retry, a failed confirmation aborts setup before any
+        # gateway or sandbox is touched: the strict stop keeps the
+        # gateway (no gateway.stop), the preserve stays recorded, and no
+        # sandbox is created over the untracked leftovers.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+        backend._gateway_preserved_for_reclaim = True
+
+        def configure(steps):
+            steps.delete.side_effect = RuntimeError(self._STALL)
+            steps.reclaim.side_effect = RuntimeError(
+                "could not reclaim the stalled sandbox's containers: still present"
+            )
+
+        with pytest.raises(RuntimeError, match="could not reclaim"):
+            self._setup(
+                backend,
+                tmp_path,
+                monkeypatch,
+                exists=True,
+                saved=saved,
+                configure=configure,
+                is_running=False,
+            )
+        self.gateway_stop.assert_not_called()
+        self.gateway_start.assert_not_called()
+        self.steps.create.assert_not_called()
+        self.provider.setup.assert_not_called()
+        assert backend._gateway_preserved_for_reclaim is True
+        out = capsys.readouterr().out
+        assert "confirming before this run" in out
+
+    def test_a_plain_setup_without_the_flag_never_runs_the_confirmation(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R19-1: with no preserve recorded the confirmation block is a
+        # no-op: setup proceeds as it did before, straight into the
+        # normal flow.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+
+        create, _, _ = self._setup(backend, tmp_path, monkeypatch, exists=True, saved=saved)
+
+        create.assert_called_once()
+        out = capsys.readouterr().out
+        assert "confirming before this run" not in out
+
+    def test_a_confirmed_absent_record_never_reaches_the_delete(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R12-3: the capture saw the not-found signature (the bounded read
+        # succeeded and reported not-found), so the deletion already
+        # finished and there is nothing to attribute. The recreation
+        # proceeds directly to create; the delete is never reached, even if
+        # it would stall, and the reclaim never runs.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+
+        def configure(steps):
+            steps.record.return_value = None  # the record is gone
+            steps.delete.side_effect = RuntimeError(self._STALL)
+
+        self._setup(backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure)
+        self.steps.delete.assert_not_called()
+        self.steps.reclaim.assert_not_called()
+        self.gateway_stop.assert_not_called()
+        self.gateway_start.assert_not_called()
+        self.steps.create.assert_called_once()
+        self.provider.setup.assert_called_once()
+        logged = capsys.readouterr().out
+        assert "The sandbox is gone; creating a fresh one" in logged
+
+    def test_the_recovery_path_prints_the_shared_stall_note_not_the_old_may_remain_line(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # The note is shared with stop()'s handler via _STALLED_DELETE_NOTE, and
+        # the recovery path reclaims the containers itself, so it must not also
+        # tell the operator they may remain.
+        self._stalled_recreation(tmp_path, monkeypatch, RuntimeError(self._STALL))
+        logged = capsys.readouterr().out
+        assert openshell_backend._STALLED_DELETE_NOTE in logged
+        assert "compute-driver subprocess" in logged
+        assert "may remain" not in logged
+
+    def test_a_reclaim_that_removes_live_containers_continues(self, tmp_path, monkeypatch, capsys):
+        # The recreation path reclaims the stalled sandbox's containers before
+        # the gateway restart; setup() then continues and logs what was removed.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+
+        def configure(steps):
+            steps.delete.side_effect = RuntimeError(self._STALL)
+            steps.reclaim.return_value = ["openshell-default--ci-abc"]
+
+        self._setup(backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure)
+        self.steps.reclaim.assert_called_once_with(self._CAPTURED_ID)
+        self.gateway_stop.assert_called_once_with()
+        self.gateway_start.assert_called_once_with()
+        self.steps.create.assert_called_once()
+        logged = capsys.readouterr().out
+        assert "Stopped and removed the stalled sandbox's containers by label:" in logged
+        assert "openshell-default--ci-abc" in logged
+
+    def test_a_reclaim_failure_aborts_setup_without_a_restart_or_a_create(
+        self, tmp_path, monkeypatch
+    ):
+        # Fail closed: when the reclamation cannot be confirmed, setup() must
+        # raise instead of creating another sandbox over untracked leftovers.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+
+        def configure(steps):
+            steps.delete.side_effect = RuntimeError(self._STALL)
+            steps.reclaim.side_effect = RuntimeError(
+                "could not read the OpenShell sandbox record for sandbox ci"
+            )
+
+        with pytest.raises(RuntimeError, match="could not read the OpenShell sandbox record"):
+            self._setup(
+                backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure
+            )
+        self.steps.reclaim.assert_called_once_with(self._CAPTURED_ID)
+        self.gateway_stop.assert_not_called()
+        self.gateway_start.assert_not_called()
+        self.steps.create.assert_not_called()
+        self.provider.setup.assert_not_called()
+
+    def test_the_provider_delete_is_skipped_after_a_gateway_restart(self, tmp_path, monkeypatch):
+        # The fresh gateway has no provider record; running `provider delete`
+        # against it with check=True would fail.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+
+        def configure(steps):
+            backend.harness.auth_mode_for_env.return_value = "anthropic"
+            steps.delete.side_effect = RuntimeError(self._STALL)
+
+        self._setup(backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure)
+        self.gateway_stop.assert_called_once_with()
+        self.gateway_start.assert_called_once_with()
+        self.provider.delete.assert_not_called()
+        self.provider.setup.assert_called_once()
+        assert self.provider.setup.call_args.kwargs["auth_mode"] == "anthropic"
+        self.steps.create.assert_called_once()
+
+    def test_a_non_stall_delete_failure_does_not_restart_the_gateway(self, tmp_path, monkeypatch):
+        # A CalledProcessError from the delete command is a different failure
+        # family (gateway not running, sandbox-not-found race, workspace
+        # authz) where a gateway restart is not the remedy.
+        with pytest.raises(subprocess.CalledProcessError):
+            self._stalled_recreation(
+                tmp_path,
+                monkeypatch,
+                subprocess.CalledProcessError(1, ["openshell", "sandbox", "delete", "ci"]),
+            )
+        self.gateway_stop.assert_not_called()
+        self.gateway_start.assert_not_called()
+        self.steps.create.assert_not_called()
+
+    def test_the_gateway_recovery_is_one_shot(self, tmp_path, monkeypatch):
+        # If the recreated sandbox cannot be created after the restart, the
+        # error propagates: no retry, no second delete attempt.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+
+        def configure(steps):
+            steps.delete.side_effect = RuntimeError(self._STALL)
+            steps.create.side_effect = RuntimeError("sandbox create exploded")
+
+        with pytest.raises(RuntimeError, match="sandbox create exploded"):
+            self._setup(
+                backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure
+            )
+        self.gateway_stop.assert_called_once_with()
+        self.gateway_start.assert_called_once_with()
+        self.steps.delete.assert_called_once_with()
+        self.steps.reclaim.assert_called_once_with(self._CAPTURED_ID)
+        self.steps.create.assert_called_once()
+
+    @pytest.mark.parametrize("failing", ["gateway_stop", "gateway_start"])
+    def test_a_failed_gateway_restart_propagates_without_a_retry(
+        self, tmp_path, monkeypatch, failing
+    ):
+        # If the recovery's own gateway stop/start raises, the error
+        # propagates out of setup(): no retry, no sandbox.create, and no
+        # second delete attempt.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+
+        def configure(steps):
+            steps.delete.side_effect = RuntimeError(self._STALL)
+            getattr(steps, failing).side_effect = RuntimeError("gateway restart exploded")
+
+        with pytest.raises(RuntimeError, match="gateway restart exploded"):
+            self._setup(
+                backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure
+            )
+        self.steps.delete.assert_called_once_with()
+        self.steps.reclaim.assert_called_once_with(self._CAPTURED_ID)
+        self.steps.create.assert_not_called()
+        self.provider.setup.assert_not_called()
+        self.gateway_stop.assert_called_once_with()
+        if failing == "gateway_stop":
+            self.gateway_start.assert_not_called()
+        else:
+            self.gateway_start.assert_called_once_with()
+
+    def test_a_mid_deletion_record_is_never_reused(self, tmp_path, monkeypatch, capsys):
+        # A record already in phase Deleting (wedged by an earlier run) must
+        # not be reused: the reuse probe is a no-op without a profile, so the
+        # run would fail later with 'sandbox ci is not ready' instead of
+        # reaching the recovery. The recreation path takes it instead, with
+        # its own reason line.
+        profile = SandboxProfile(egress=("npm",))
+        saved = _profile_identity("Codex", None, "openai", profile)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=profile)
+
+        def configure(steps):
+            steps.record.return_value = {
+                "id": self._CAPTURED_ID,
+                "name": "ci",
+                "workspace": "default",
+                "phase": "Deleting",
+            }
+
+        create, delete, _ = self._setup(
+            backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure
+        )
+        delete.assert_called_once_with()
+        create.assert_called_once()
+        logged = capsys.readouterr().out
+        assert "Sandbox already exists" not in logged
+        assert "Sandbox is mid-deletion; recreating OpenShell sandbox" in logged
+        # The id passed to the reclaim comes from the record read.
+        self.steps.record.assert_called_once_with()
+
+    def test_a_ready_record_is_reused(self, tmp_path, monkeypatch, capsys):
+        # A matching identity plus a Ready-phase record still reuses the
+        # sandbox: no delete, no create.
+        profile = SandboxProfile(egress=("npm",))
+        saved = _profile_identity("Codex", None, "openai", profile)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=profile)
+
+        def configure(steps):
+            steps.record.return_value = dict(self._READY_RECORD)
+
+        create, delete, _ = self._setup(
+            backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure
+        )
+        delete.assert_not_called()
+        create.assert_not_called()
+        logged = capsys.readouterr().out
+        assert "Sandbox already exists" in logged
+        assert "mid-deletion" not in logged
+        assert "recreating OpenShell sandbox" not in logged
+
+    def test_a_record_read_failure_is_tolerated_and_reuses_as_before(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # A record read failure is tolerated: setup proceeds exactly as
+        # before (reuse or recreate per identity), and a stall fail-closes.
+        profile = SandboxProfile(egress=("npm",))
+        saved = _profile_identity("Codex", None, "openai", profile)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=profile)
+
+        def configure(steps):
+            steps.record.side_effect = RuntimeError("gateway down")
+
+        create, delete, _ = self._setup(
+            backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure
+        )
+        delete.assert_not_called()
+        create.assert_not_called()
+        logged = capsys.readouterr().out
+        assert "WARNING: could not read the existing sandbox record: gateway down" in logged
+
+    def test_a_confirmed_absent_record_is_recreated_without_reuse_or_delete(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R12-3: a background deletion finished between the exists() probe
+        # and the record read. The bounded read succeeded and reported
+        # not-found, so the sandbox is gone: reuse must not return success
+        # with nothing behind it, and the delete and reclaim must not run
+        # (there is nothing to delete). The flow proceeds directly to a
+        # fresh create.
+        profile = SandboxProfile(egress=("npm",))
+        saved = _profile_identity("Codex", None, "openai", profile)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=profile)
+
+        def configure(steps):
+            steps.record.return_value = None
+
+        create, delete, _ = self._setup(
+            backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure
+        )
+        delete.assert_not_called()
+        self.steps.reclaim.assert_not_called()
+        create.assert_called_once()
+        logged = capsys.readouterr().out
+        assert "Sandbox already exists" not in logged
+        assert "The sandbox is gone; creating a fresh one" in logged
+
+    def test_the_reclaimed_id_comes_from_the_record_read(self, tmp_path, monkeypatch):
+        # The pre-delete capture is the record read at the top of the
+        # recreation branch; the reclaim receives its id.
+        old = SandboxProfile(egress=("npm",))
+        new = SandboxProfile(egress=("npm", "goproxy"))
+        saved = _profile_identity("Codex", None, "openai", old)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=new)
+        record_id = "id-from-record-02"
+
+        def configure(steps):
+            steps.record.return_value = {
+                "id": record_id,
+                "name": "ci",
+                "workspace": "default",
+                "phase": "Deleting",
+            }
+            steps.delete.side_effect = RuntimeError(self._STALL)
+
+        self._setup(backend, tmp_path, monkeypatch, exists=True, saved=saved, configure=configure)
+        # One record read, before the delete; the reclaim gets its id.
+        self.steps.record.assert_called_once_with()
+        self.steps.reclaim.assert_called_once_with(record_id)
+
+    def test_config_change_path_aborts_when_the_strict_reclaim_fails(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # setup()'s config-change branch continues to a new gateway and a
+        # new sandbox, so an unconfirmed reclaim must abort it there, like
+        # the direct recreation path fail-closes on the same condition.
+        # R11-1: the strict abort leaves the gateway running; stopping it
+        # would destroy the only record of the id.
+        saved = openshell_backend._sandbox_identity("Codex", None, "openai")
+        backend = create_backend("openshell", harness=mock.Mock())
+
+        def configure(steps):
+            steps.delete.side_effect = RuntimeError(self._STALL)
+            steps.reclaim.side_effect = RuntimeError(
+                "could not reclaim the stalled sandbox's containers: still present"
+            )
+
+        with pytest.raises(RuntimeError, match="could not reclaim"):
+            self._setup(
+                backend,
+                tmp_path,
+                monkeypatch,
+                exists=True,
+                saved=saved,
+                configure=configure,
+                is_running=[True, True],
+                config_current=False,
+            )
+        self.steps.reclaim.assert_called_once_with(self._CAPTURED_ID)
+        self.gateway_stop.assert_not_called()
+        self.gateway_start.assert_not_called()
+        self.steps.create.assert_not_called()
+        self.provider.setup.assert_not_called()
+        out = capsys.readouterr().out
+        assert "Gateway left running with the wedged record for a retry to reclaim" in out
+        assert "Gateway stopped" not in out
+
+    def test_config_change_path_aborts_when_the_capture_fails(self, tmp_path, monkeypatch, capsys):
+        # A record read failure cannot confirm the cleanup either, but the
+        # bounded delete is attempted now: a successful delete would confirm
+        # absence (its poll loop saw the not-found signature). A stall keeps
+        # the config-change path from proceeding to a fresh gateway and a new
+        # sandbox: under strict_reclaim the unconfirmable-capture outcome
+        # raises ('could not be confirmed'), the gateway stays running.
+        saved = openshell_backend._sandbox_identity("Codex", None, "openai")
+        backend = create_backend("openshell", harness=mock.Mock())
+
+        def configure(steps):
+            steps.record.side_effect = RuntimeError("gateway down")
+            steps.delete.side_effect = RuntimeError(self._STALL)
+
+        with pytest.raises(RuntimeError, match="could not be confirmed"):
+            self._setup(
+                backend,
+                tmp_path,
+                monkeypatch,
+                exists=True,
+                saved=saved,
+                configure=configure,
+                is_running=[True, True],
+                config_current=False,
+            )
+        self.steps.delete.assert_called_once_with()
+        self.steps.reclaim.assert_not_called()
+        self.gateway_stop.assert_not_called()
+        self.gateway_start.assert_not_called()
+        self.steps.create.assert_not_called()
+        self.provider.setup.assert_not_called()
+        out = capsys.readouterr().out
+        assert "Gateway left running with the wedged record for a retry to reclaim" in out
+        assert "Gateway stopped" not in out
+
+    def test_config_change_path_proceeds_when_the_reclaim_succeeds(self, tmp_path, monkeypatch):
+        # The same stalled delete with a successful reclaim: the
+        # config-change path continues to a fresh gateway and a new sandbox.
+        saved = openshell_backend._sandbox_identity("Codex", "old-img", "openai")
+        backend = create_backend("openshell", harness=mock.Mock(), image="new-img")
+
+        def configure(steps):
+            # The config-change stop() takes the stall; the recreation's
+            # delete after the restart succeeds.
+            steps.delete.side_effect = [RuntimeError(self._STALL), None]
+            steps.reclaim.return_value = ["openshell-ci-old"]
+
+        self._setup(
+            backend,
+            tmp_path,
+            monkeypatch,
+            exists=True,
+            saved=saved,
+            configure=configure,
+            is_running=[True, True, False],
+            config_current=False,
+        )
+        self.steps.reclaim.assert_called_once_with(self._CAPTURED_ID)
+        self.gateway_stop.assert_called_once_with()
+        self.gateway_start.assert_called_once_with()
+        self.steps.create.assert_called_once()
+
+    def test_config_change_path_proceeds_when_the_capture_fails_and_the_delete_succeeds(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R13-2: a record read that fails transiently must not abort the
+        # config-change path when the bounded delete then succeeds: a
+        # successful delete is a confirmation of absence (its poll loop saw
+        # the not-found signature), so the strict stop confirms the cleanup
+        # and setup proceeds to a fresh gateway and a new sandbox.
+        saved = openshell_backend._sandbox_identity("Codex", None, "openai")
+        backend = create_backend("openshell", harness=mock.Mock())
+
+        def configure(steps):
+            # One read (inside the strict stop) fails; the bounded delete
+            # then succeeds (the sandbox is really gone).
+            steps.record.side_effect = RuntimeError("gateway down")
+
+        self._setup(
+            backend,
+            tmp_path,
+            monkeypatch,
+            exists=False,
+            saved=saved,
+            configure=configure,
+            is_running=[True, True, False],
+            config_current=False,
+        )
+        self.steps.delete.assert_called_once_with()
+        self.steps.reclaim.assert_not_called()
+        self.gateway_stop.assert_called_once_with()
+        self.gateway_start.assert_called_once_with()
+        self.steps.create.assert_called_once()
+        out = capsys.readouterr().out
+        # The strict stop confirmed absence (the delete's poll loop saw the
+        # not-found signature), logged the deletion, and did not preserve
+        # the gateway.
+        assert "Sandbox deleted" in out
+        assert "Gateway left running with the wedged record" not in out
+
+    def test_a_strict_abort_leaves_the_record_so_the_next_setup_recreates(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R11-1, end to end of one abort plus one retry: the config-change
+        # setup raises on the unconfirmed reclaim and must leave the gateway
+        # running (stopping it would destroy the only record of the id). A
+        # following setup() with the wedged record then takes the
+        # mid-deletion recreation path instead of creating a sandbox
+        # directly over the leftovers. The profile is unchanged: only the
+        # gateway config changed, so the saved identity still matches.
+        profile = SandboxProfile(egress=("npm",))
+        saved = _profile_identity("Codex", None, "openai", profile)
+        backend = create_backend("openshell", harness=mock.Mock(), sandbox_profile=profile)
+        wedged = {
+            "id": self._CAPTURED_ID,
+            "name": "ci",
+            "workspace": "default",
+            "phase": "Deleting",
+        }
+
+        def configure(steps):
+            steps.record.return_value = dict(wedged)
+            steps.delete.side_effect = RuntimeError(self._STALL)
+            steps.reclaim.side_effect = RuntimeError(
+                "could not reclaim the stalled sandbox's containers: still present"
+            )
+
+        with pytest.raises(RuntimeError, match="could not reclaim"):
+            self._setup(
+                backend,
+                tmp_path,
+                monkeypatch,
+                exists=True,
+                saved=saved,
+                configure=configure,
+                is_running=[True, True],
+                config_current=False,
+            )
+        self.steps.reclaim.assert_called_once_with(self._CAPTURED_ID)
+        self.gateway_stop.assert_not_called()
+        out = capsys.readouterr().out
+        assert "Gateway left running with the wedged record for a retry to reclaim" in out
+
+        # The gateway is still running and still holds the wedged record:
+        # the next setup() first confirms the pending preserve (R19-1). Its
+        # own teardown replaces the gateway with a fresh one (a fresh
+        # gateway holds no record for the old sandbox and no provider
+        # either), so the retry models exactly that: the strict gate reads
+        # the wedged record once more, and the fresh gateway reports no
+        # sandbox and no provider, skipping the sandbox_exists block and
+        # going straight to provider setup and creation.
+        def configure_retry(steps):
+            steps.record.return_value = dict(wedged)
+            steps.delete.side_effect = RuntimeError(self._STALL)
+            steps.reclaim.return_value = ["openshell-ci-wedged"]
+
+        create, delete, _ = self._setup(
+            backend,
+            tmp_path,
+            monkeypatch,
+            exists=False,
+            saved=saved,
+            configure=configure_retry,
+            # The confirmation gate probes once (gateway still up), then
+            # the gateway section's config and start checks both read the
+            # fresh gateway as down.
+            is_running=[True, False, False],
+            config_current=True,
+        )
+        logged = capsys.readouterr().out
+        assert "confirming before this run" in logged
+        assert "Sandbox deletion did not finish" in logged
+        assert "The sandbox is gone; creating a fresh one" not in logged
+        # One confirmation cycle: one record read, one stalled delete, one
+        # reclaim, one teardown - then the fresh gateway serves no sandbox,
+        # so setup creates directly.
+        assert self.steps.record.call_count == 1
+        assert delete.call_count == 1
+        assert self.steps.reclaim.call_count == 1
+        assert self.gateway_stop.call_count == 1
+        assert self.gateway_start.call_count == 1
+        create.assert_called_once()
+
+
+class TestStop:
+    """stop() must not let a stalled cleanup flip a finished run's exit code."""
+
+    _ID = "captured-stop-id-01"
+    _RECORD = json.dumps(
+        {"id": _ID, "name": "ci", "workspace": "default", "phase": "Deleting"}
+    ).encode()
+
+    @staticmethod
+    def _hung_run(args, **kwargs):
+        # The delete RPC is bounded, so a wedged gateway hangs the accept.
+        if args[:3] == ["openshell", "sandbox", "delete"]:
+            assert kwargs.get("timeout") == sandbox._DELETE_ACCEPT_TIMEOUT_SECONDS
+            raise subprocess.TimeoutExpired(args, sandbox._DELETE_ACCEPT_TIMEOUT_SECONDS)
+        if args[-2:] == ["-o", "json"]:
+            return _completed(0, stdout=TestStop._RECORD)
+        return _completed(0)  # sandbox get: cleanup still pending
+
+    def _make_backend(self, tmp_path, monkeypatch):
+        state = tmp_path / "state.json"
+        saved = '{"auth_mode": "openai", "harness": "Codex", "image": null}\n'
+        state.write_text(saved)
+        monkeypatch.setenv("AGENTIC_CI_OPENSHELL_STATE", str(state))
+        monkeypatch.setenv("HOME", str(tmp_path))
+        backend = create_backend("openshell", harness=mock.Mock())
+        return backend, state, saved
+
+    def test_an_unconfirmed_probe_preserves_the_identity_and_gateway(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # A probe that cannot run (spawn failure, undecodable output) says
+        # nothing about the gateway, so a plain standalone stop acts on
+        # nothing: no erasure, no teardown, only a warning; the next run
+        # can confirm and clean up safely.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", side_effect=OSError(11)),
+            mock.patch(f"{openshell}.sandbox.exists"),
+            mock.patch(f"{openshell}.sandbox.record"),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+        ):
+            backend.stop()
+
+        gateway_stop.assert_not_called()
+        assert state.read_text() == saved
+        out = capsys.readouterr().out
+        assert "keeping the sandbox identity and the gateway" in out
+        assert "No sandbox to stop" not in out
+
+    def test_a_strict_unconfirmed_probe_decides_with_the_record_read(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Under strict_reclaim the same unconfirmed probe routes into the
+        # bounded, signature-checked record read, exactly like a False
+        # probe: the record decides, not the probe.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+        wedged_record = {"id": "abc", "name": "ci", "workspace": "default", "phase": "Deleting"}
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", side_effect=OSError(11)),
+            mock.patch(f"{openshell}.sandbox.exists") as exists_mock,
+            mock.patch(f"{openshell}.sandbox.record", return_value=dict(wedged_record)),
+            mock.patch(
+                f"{openshell}.sandbox.delete", side_effect=RuntimeError("deletion did not finish")
+            ),
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers", return_value=[]
+            ) as reclaim,
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+        ):
+            backend.stop(strict_reclaim=True)
+
+        exists_mock.assert_not_called()
+        reclaim.assert_called_once_with("abc")
+        gateway_stop.assert_called_once()
+        assert backend._gateway_preserved_for_reclaim is False
+        # The delete stalled, so the identity is not cleared here; the next
+        # run's fresh gateway reports no sandbox and clears it before the
+        # create.
+        assert state.read_text() == saved
+        out = capsys.readouterr().out
+        assert "WARNING: the gateway status probe failed" in out
+        assert "No sandbox to stop" not in out
+
+    def test_a_hung_delete_command_is_logged_and_the_gateway_still_stops(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # The delete RPC is bounded, so a wedged gateway hangs the accept;
+        # it falls through to the wait loop, whose RuntimeError reaches
+        # stop(): it is logged, not raised, the identity file is kept, and
+        # the gateway is stopped either way.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=True),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run) as run,
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+        ):
+            backend.stop()
+
+        # the id capture, the hung delete, three get polls; the reclaim then
+        # fails closed (the gateway recorded no socket and HOME is empty):
+        # logged, not raised
+        assert run.call_count == 5
+        gateway_stop.assert_called_once_with()
+        out = capsys.readouterr().out
+        assert "Sandbox deletion did not finish" in out
+        assert "deletion did not finish within 60s; last poll: the sandbox was still present" in out
+        assert "(the initial delete command also did not return within 60s)" in out
+        assert "Sandbox deleted" not in out
+        assert "Gateway stopped" in out
+        # The identity is kept: the sandbox was not deleted.
+        assert state.read_text() == saved
+
+    def test_the_stall_note_and_the_leftover_containers_line_are_both_printed(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # The note is shared with setup()'s recovery path via _STALLED_DELETE_NOTE;
+        # stop() attempts the reclaim best effort, and here it fails (the gateway
+        # recorded no socket and HOME is empty), so stop() also says the
+        # containers may remain.
+        backend, _, _ = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=True),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop"),
+        ):
+            backend.stop()
+
+        out = capsys.readouterr().out
+        assert openshell_backend._STALLED_DELETE_NOTE in out
+        assert "compute-driver subprocess" in out
+        assert "Reclaim attempt in stop() failed" in out
+        assert "Leftover sandbox containers may remain untracked" in out
+
+    def test_a_stalled_delete_plus_a_successful_reclaim_logs_the_removed_names(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # The gateway still serves the record, so stop() attempts the same
+        # reclaim the setup() recovery path runs: the removed names are
+        # logged and the exit path is unchanged. The reclaim receives the id
+        # captured before the delete.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=True),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers",
+                return_value=["openshell-ci-abc"],
+            ) as reclaim,
+        ):
+            backend.stop()
+
+        reclaim.assert_called_once_with(self._ID)
+        gateway_stop.assert_called_once_with()
+        out = capsys.readouterr().out
+        assert "Stopped and removed the stalled sandbox's containers" in out
+        assert "openshell-ci-abc" in out
+        assert "Leftover sandbox containers may remain untracked" not in out
+        assert "Sandbox deleted" not in out
+        assert "Gateway stopped" in out
+        # The identity is kept: the sandbox was not deleted.
+        assert state.read_text() == saved
+
+    def test_a_stalled_delete_plus_a_failing_reclaim_logs_and_completes(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # A reclaim failure must not flip a finished run's exit code: the
+        # RuntimeError is logged, stop() completes and the gateway stops.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=True),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers",
+                side_effect=RuntimeError(
+                    "could not read the OpenShell sandbox record for sandbox ci"
+                ),
+            ) as reclaim,
+        ):
+            backend.stop()
+
+        reclaim.assert_called_once_with(self._ID)
+        gateway_stop.assert_called_once_with()
+        out = capsys.readouterr().out
+        assert "Reclaim attempt in stop() failed" in out
+        assert "could not read the OpenShell sandbox record" in out
+        assert "Leftover sandbox containers may remain untracked" in out
+        assert "Gateway stopped" in out
+        assert state.read_text() == saved
+
+    def test_a_permission_error_from_the_reclaim_does_not_escape_stop(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # stop() runs unguarded at the very end of the run (cli.py), so an
+        # OSError (a PermissionError from the podman calls) must not escape
+        # either: it would mask the agent's exit code.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=True),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers",
+                side_effect=PermissionError("podman access denied"),
+            ) as reclaim,
+        ):
+            backend.stop()
+
+        reclaim.assert_called_once_with(self._ID)
+        gateway_stop.assert_called_once_with()
+        out = capsys.readouterr().out
+        assert "Reclaim attempt in stop() failed" in out
+        assert "podman access denied" in out
+        assert "Leftover sandbox containers may remain untracked" in out
+        assert "Gateway stopped" in out
+        assert state.read_text() == saved
+
+    def test_a_record_gone_before_the_delete_clears_the_identity(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # The capture saw the not-found signature: the record was already
+        # gone before the delete ran. The delete must not run at all:
+        # deleting a confirmed-absent record would surface the CLI's
+        # not-found error as a CalledProcessError, a different failure
+        # family stop() does not swallow. The identity file is cleared
+        # like every other stop path and the teardown proceeds.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=True),
+            mock.patch(f"{openshell}.sandbox.record", return_value=None),
+            mock.patch(f"{openshell}.sandbox.delete") as delete_mock,
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(f"{openshell}.sandbox.reclaim_stalled_containers") as reclaim,
+        ):
+            backend.stop()
+
+        delete_mock.assert_not_called()
+        reclaim.assert_not_called()
+        gateway_stop.assert_called_once_with()
+        assert not state.exists()
+        out = capsys.readouterr().out
+        assert "The sandbox record is gone" in out
+        assert "Gateway stopped" in out
+
+    def test_a_strict_reclaim_failure_leaves_the_gateway_running(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R11-1: the strict abort must not tear down the gateway it failed
+        # to clean up: stopping it would destroy the sandbox record (the
+        # only surviving attribution of the leftovers), so the wedged
+        # record and the leftovers would be permanently unreclaimable. The
+        # raise still propagates. R12-2: the strict gate reads the record
+        # with the bounded, signature-checked read instead of exists().
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists") as exists_mock,
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                return_value={
+                    "id": self._ID,
+                    "name": "ci",
+                    "workspace": "default",
+                    "phase": "Deleting",
+                },
+            ),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers",
+                side_effect=RuntimeError("could not reclaim the stalled sandbox's containers"),
+            ),
+            pytest.raises(RuntimeError, match="could not reclaim"),
+        ):
+            backend.stop(strict_reclaim=True)
+
+        exists_mock.assert_not_called()
+        gateway_stop.assert_not_called()
+        assert backend._gateway_preserved_for_reclaim is True
+        out = capsys.readouterr().out
+        assert "Gateway left running with the wedged record for a retry to reclaim" in out
+        assert "Gateway stopped" not in out
+        assert state.read_text() == saved
+
+    def test_a_strict_capture_failure_leaves_the_gateway_running(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R13-2: a strict read that fails with something other than the
+        # not-found signature is unconfirmed, but the bounded delete is now
+        # attempted: delete() returns only when its own poll loop sees the
+        # not-found signature, so a successful delete would confirm absence.
+        # A stall reaches the same unconfirmable-capture outcome the read
+        # failure used to give: the 'could not be confirmed' raise (chained
+        # from the read failure), the gateway preserved, the identity kept,
+        # and the reclaim never attempted (there is no id).
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists") as exists_mock,
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                side_effect=RuntimeError("record unreadable"),
+            ),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(f"{openshell}.sandbox.reclaim_stalled_containers") as reclaim,
+            pytest.raises(RuntimeError, match="could not be confirmed"),
+        ):
+            backend.stop(strict_reclaim=True)
+
+        exists_mock.assert_not_called()
+        reclaim.assert_not_called()
+        gateway_stop.assert_not_called()
+        assert backend._gateway_preserved_for_reclaim is True
+        out = capsys.readouterr().out
+        assert "could not read the existing sandbox record: record unreadable" in out
+        assert "Sandbox deletion did not finish" in out
+        assert "Gateway left running with the wedged record for a retry to reclaim" in out
+        assert "Gateway stopped" not in out
+        assert state.read_text() == saved
+
+    def test_a_strict_reclaim_interrupt_preserves_the_gateway(self, tmp_path, monkeypatch, capsys):
+        # R19-2: an interrupt during the reclaim skips the RuntimeError/
+        # OSError handlers, so the preserve must be recorded before the
+        # call; stop()'s finally then keeps the gateway (the wedged
+        # record is the only attribution of the leftovers) and the
+        # KeyboardInterrupt propagates to the caller unchanged.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=True),
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                return_value={
+                    "id": self._ID,
+                    "name": "ci",
+                    "workspace": "default",
+                    "phase": "Deleting",
+                },
+            ),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers",
+                side_effect=KeyboardInterrupt(),
+            ),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            backend.stop(strict_reclaim=True)
+
+        gateway_stop.assert_not_called()
+        assert backend._gateway_preserved_for_reclaim is True
+        out = capsys.readouterr().out
+        assert "Gateway left running with the wedged record for a retry to reclaim" in out
+        assert "Gateway stopped" not in out
+        assert state.read_text() == saved
+
+    def test_a_preserved_reclaim_interrupt_keeps_the_gateway(self, tmp_path, monkeypatch, capsys):
+        # R19-2: the same interrupt in a standalone stop honoring an
+        # earlier preserve: the flag is recorded before the call, so the
+        # interrupt propagates out of stop() (the backstop contract) with
+        # the gateway kept and the flag set; stop() adds no error of its
+        # own.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        backend._gateway_preserved_for_reclaim = True
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=True),
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                return_value={
+                    "id": self._ID,
+                    "name": "ci",
+                    "workspace": "default",
+                    "phase": "Deleting",
+                },
+            ),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers",
+                side_effect=KeyboardInterrupt(),
+            ),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            backend.stop()
+
+        gateway_stop.assert_not_called()
+        assert backend._gateway_preserved_for_reclaim is True
+        out = capsys.readouterr().out
+        assert "Gateway left running with the wedged record for a retry to reclaim" in out
+        assert "Gateway stopped" not in out
+        assert state.read_text() == saved
+
+    @pytest.mark.parametrize("mode", ["strict", "preserved"])
+    def test_a_confirmed_reclaim_clears_a_pending_preserve_and_tears_down(
+        self, mode, tmp_path, monkeypatch, capsys
+    ):
+        # R19-2: the confirmation clears the pre-set preserve (the
+        # reclaim reported, whether it removed containers or found
+        # none), so the teardown proceeds in the strict and preserved
+        # paths as it does today once the leftovers are confirmed gone.
+        backend, state, _ = self._make_backend(tmp_path, monkeypatch)
+        backend._gateway_preserved_for_reclaim = True
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=True),
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                return_value={
+                    "id": self._ID,
+                    "name": "ci",
+                    "workspace": "default",
+                    "phase": "Deleting",
+                },
+            ),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers",
+                return_value=["openshell-ci-wedged"],
+            ) as reclaim,
+        ):
+            if mode == "strict":
+                backend.stop(strict_reclaim=True)
+            else:
+                backend.stop()
+
+        reclaim.assert_called_once_with(self._ID)
+        gateway_stop.assert_called_once_with()
+        assert backend._gateway_preserved_for_reclaim is False
+        out = capsys.readouterr().out
+        assert "Gateway stopped" in out
+
+    def test_a_none_capture_is_only_logged(self, tmp_path, monkeypatch, capsys):
+        # The capture failed (not the not-found signature): the failure is
+        # logged, the reclaim is not attempted, the identity is kept, and
+        # the gateway still stops.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=True),
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                side_effect=RuntimeError("record unreadable"),
+            ),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(f"{openshell}.sandbox.reclaim_stalled_containers") as reclaim,
+        ):
+            backend.stop()
+
+        reclaim.assert_not_called()
+        gateway_stop.assert_called_once_with()
+        out = capsys.readouterr().out
+        assert "could not be captured" in out
+        assert "Leftover sandbox containers may remain untracked" in out
+        assert "Gateway stopped" in out
+        assert state.read_text() == saved
+
+    def test_a_permission_error_capture_is_only_logged(self, tmp_path, monkeypatch, capsys):
+        # A spawn-level OSError (PermissionError, EAGAIN, ENOMEM) from the id
+        # capture must not escape stop() either: stop() runs unguarded at
+        # the very end of the run, and an escaping exception would mask the
+        # agent's exit code.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=True),
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                side_effect=PermissionError("spawn denied"),
+            ),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(f"{openshell}.sandbox.reclaim_stalled_containers") as reclaim,
+        ):
+            backend.stop()
+
+        reclaim.assert_not_called()
+        gateway_stop.assert_called_once_with()
+        out = capsys.readouterr().out
+        assert "could not be captured" in out
+        assert "Leftover sandbox containers may remain untracked" in out
+        assert "Gateway stopped" in out
+        assert state.read_text() == saved
+
+    def test_a_strict_abort_preserves_the_gateway_through_the_backstop(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R12-1(a): the real callers (cli.py, the skill session) run a
+        # best-effort stop() right after the strict abort raises. That
+        # backstop must not tear the gateway down while its reclaim also
+        # cannot confirm the leftovers are gone: the wedged record is the
+        # only surviving attribution of the leftovers.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+        wedged = {
+            "id": self._ID,
+            "name": "ci",
+            "workspace": "default",
+            "phase": "Deleting",
+        }
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=True),
+            mock.patch(f"{openshell}.sandbox.record", return_value=dict(wedged)),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers",
+                side_effect=RuntimeError("could not reclaim the stalled sandbox's containers"),
+            ),
+            pytest.raises(RuntimeError, match="could not reclaim"),
+        ):
+            backend.stop(strict_reclaim=True)
+
+        assert backend._gateway_preserved_for_reclaim is True
+        gateway_stop.assert_not_called()
+        capsys.readouterr()
+
+        # The automatic best-effort backstop: the reclaim fails again.
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.record", return_value=dict(wedged)),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers",
+                side_effect=RuntimeError("could not reclaim the stalled sandbox's containers"),
+            ),
+        ):
+            backend.stop()
+
+        gateway_stop.assert_not_called()
+        out = capsys.readouterr().out
+        assert "Gateway left running with the wedged record for a retry to reclaim" in out
+        assert "Gateway stopped" not in out
+        # The preserve decision survives the backstop.
+        assert backend._gateway_preserved_for_reclaim is True
+        assert state.read_text() == saved
+
+    def test_a_backstop_whose_reclaim_succeeds_tears_the_gateway_down(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R12-1(b): the strict abort raises; the automatic best-effort
+        # backstop's reclaim then succeeds, so the teardown proceeds and
+        # the preserve flag clears.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+        wedged = {
+            "id": self._ID,
+            "name": "ci",
+            "workspace": "default",
+            "phase": "Deleting",
+        }
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=True),
+            mock.patch(f"{openshell}.sandbox.record", return_value=dict(wedged)),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers",
+                side_effect=RuntimeError("could not reclaim the stalled sandbox's containers"),
+            ),
+            pytest.raises(RuntimeError, match="could not reclaim"),
+        ):
+            backend.stop(strict_reclaim=True)
+
+        assert backend._gateway_preserved_for_reclaim is True
+        gateway_stop.assert_not_called()
+        capsys.readouterr()
+
+        # The backstop's reclaim confirms the leftovers are gone.
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.record", return_value=dict(wedged)),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers", return_value=[]
+            ) as reclaim,
+        ):
+            backend.stop()
+
+        reclaim.assert_called_once_with(self._ID)
+        gateway_stop.assert_called_once_with()
+        assert backend._gateway_preserved_for_reclaim is False
+        out = capsys.readouterr().out
+        assert "The stalled sandbox left no containers behind." in out
+        assert "Gateway stopped" in out
+
+    def test_a_standalone_stop_without_the_flag_tears_down_on_reclaim_failure(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R12-1(c): without a preserve a strict stop recorded earlier, a
+        # reclaim failure in a plain standalone stop() keeps today's
+        # best-effort teardown: logged, never re-raised, gateway stopped.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=True),
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                return_value={
+                    "id": self._ID,
+                    "name": "ci",
+                    "workspace": "default",
+                    "phase": "Deleting",
+                },
+            ),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers",
+                side_effect=RuntimeError("could not reclaim the stalled sandbox's containers"),
+            ),
+        ):
+            backend.stop()
+
+        assert backend._gateway_preserved_for_reclaim is False
+        gateway_stop.assert_called_once_with()
+        out = capsys.readouterr().out
+        assert "Gateway stopped" in out
+
+    def test_a_strict_not_found_read_proceeds_to_teardown(self, tmp_path, monkeypatch, capsys):
+        # R12-2: a confirmed not-found read under strict_reclaim means the
+        # sandbox is gone: the identity is cleared like every other stop
+        # path, the preserve flag is cleared, and the teardown proceeds.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        backend._gateway_preserved_for_reclaim = True
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=False) as exists_mock,
+            mock.patch(f"{openshell}.sandbox.record", return_value=None),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+        ):
+            backend.stop(strict_reclaim=True)
+
+        exists_mock.assert_not_called()
+        gateway_stop.assert_called_once_with()
+        assert not state.exists()
+        assert backend._gateway_preserved_for_reclaim is False
+        out = capsys.readouterr().out
+        assert "No sandbox to stop" in out
+        assert "Gateway stopped" in out
+
+    def test_a_flag_honoring_standalone_run_preserves_the_gateway_on_an_unconfirmed_read(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R13-2: a standalone stop() honoring a preserve an earlier strict
+        # stop recorded keeps the gateway on an unconfirmed read: the bounded
+        # delete is attempted (a successful delete would confirm absence),
+        # and a stall preserves the gateway: logged, never re-raised, the
+        # identity and the record stay.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        backend._gateway_preserved_for_reclaim = True
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=True),
+            mock.patch(f"{openshell}.sandbox.exists", return_value=False) as exists_mock,
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                side_effect=RuntimeError("gateway down"),
+            ),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+        ):
+            backend.stop()
+
+        exists_mock.assert_not_called()
+        gateway_stop.assert_not_called()
+        assert backend._gateway_preserved_for_reclaim is True
+        assert state.read_text() == saved
+        out = capsys.readouterr().out
+        assert "could not read the existing sandbox record: gateway down" in out
+        assert "Sandbox deletion did not finish" in out
+        assert "Gateway left running with the wedged record for a retry to reclaim" in out
+        assert "Gateway stopped" not in out
+
+    def test_a_preserved_stop_on_a_dead_gateway_raises_and_keeps_the_flag(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # The gateway died during the recovery, so the backstop's bounded
+        # delete fails outright: the CalledProcessError propagates out of
+        # stop() (a different failure family, caught nowhere here) while the
+        # preserve flag stays set and the gateway is not torn down. That is
+        # exactly why the interrupted callers use stop_quietly(): the error
+        # must not replace the run's cancellation outcome.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        backend._gateway_preserved_for_reclaim = True
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=False),
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                side_effect=RuntimeError("gateway down"),
+            ),
+            mock.patch(
+                f"{openshell}.sandbox.delete",
+                side_effect=subprocess.CalledProcessError(
+                    1, ["openshell", "sandbox", "delete", "ci"]
+                ),
+            ) as delete,
+            mock.patch(f"{openshell}.sandbox.reclaim_stalled_containers"),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+        ):
+            with pytest.raises(subprocess.CalledProcessError):
+                backend.stop()
+
+        delete.assert_called_once_with()
+        gateway_stop.assert_not_called()
+        assert backend._gateway_preserved_for_reclaim is True
+        out = capsys.readouterr().out
+        assert "Gateway left running with the wedged record for a retry to reclaim" in out
+
+    def test_a_preserved_run_with_a_failed_probe_and_a_working_read_runs_the_delete(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R13-1: a failed status probe must not tear down a preserved
+        # gateway, even by the else branch. The bounded record read works,
+        # the delete flow runs with its id, and on the reclaim failure the
+        # flag-honoring standalone stop preserves the gateway as today.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        backend._gateway_preserved_for_reclaim = True
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=False),
+            mock.patch(f"{openshell}.sandbox.exists") as exists_mock,
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                return_value={
+                    "id": self._ID,
+                    "name": "ci",
+                    "workspace": "default",
+                    "phase": "Deleting",
+                },
+            ),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers",
+                side_effect=RuntimeError("could not reclaim the stalled sandbox's containers"),
+            ) as reclaim,
+        ):
+            backend.stop()
+
+        exists_mock.assert_not_called()
+        reclaim.assert_called_once_with(self._ID)
+        gateway_stop.assert_not_called()
+        assert backend._gateway_preserved_for_reclaim is True
+        assert state.read_text() == saved
+        out = capsys.readouterr().out
+        assert "the gateway status probe failed; using the bounded record read instead" in out
+        assert "Gateway left running with the wedged record for a retry to reclaim" in out
+        assert "Gateway stopped" not in out
+
+    def test_a_preserved_run_with_a_failed_probe_read_and_delete_tears_down(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R13-1 + R13-2: a failed status probe and a failed record read are
+        # not a dead gateway either. The bounded delete runs with no id and
+        # succeeds (its poll loop saw the not-found signature), so absence
+        # is confirmed: the identity and the preserve flag are cleared and
+        # the teardown proceeds.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        backend._gateway_preserved_for_reclaim = True
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=False),
+            mock.patch(f"{openshell}.sandbox.exists") as exists_mock,
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                side_effect=RuntimeError("gateway down"),
+            ),
+            mock.patch(f"{openshell}.sandbox.delete") as delete_mock,
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+        ):
+            backend.stop()
+
+        exists_mock.assert_not_called()
+        delete_mock.assert_called_once_with()
+        gateway_stop.assert_called_once_with()
+        assert backend._gateway_preserved_for_reclaim is False
+        assert not state.exists()
+        out = capsys.readouterr().out
+        assert "could not read the existing sandbox record: gateway down" in out
+        assert "Sandbox deleted" in out
+        assert "Gateway stopped" in out
+
+    def test_a_preserved_run_with_a_failed_probe_read_and_a_stalled_delete_preserves(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R13-2: a failed probe and a failed record read, then a stalled
+        # delete: absence still cannot be confirmed, so the standalone
+        # flag-honoring stop preserves the gateway (never re-raises) and
+        # keeps the identity.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        backend._gateway_preserved_for_reclaim = True
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=False),
+            mock.patch(f"{openshell}.sandbox.exists") as exists_mock,
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                side_effect=RuntimeError("gateway down"),
+            ),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+        ):
+            backend.stop()
+
+        exists_mock.assert_not_called()
+        gateway_stop.assert_not_called()
+        assert backend._gateway_preserved_for_reclaim is True
+        assert state.read_text() == saved
+        out = capsys.readouterr().out
+        assert "could not read the existing sandbox record: gateway down" in out
+        assert "Sandbox deletion did not finish" in out
+        assert "Gateway left running with the wedged record for a retry to reclaim" in out
+        assert "Gateway stopped" not in out
+
+    def test_a_strict_run_with_a_failed_probe_read_and_a_stalled_delete_raises(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R13-2: a failed probe and a failed record read, then a stalled
+        # delete: absence still cannot be confirmed, so the strict stop
+        # raises the 'could not be confirmed' error and the gateway is
+        # preserved.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=False),
+            mock.patch(f"{openshell}.sandbox.exists") as exists_mock,
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                side_effect=RuntimeError("gateway down"),
+            ),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            pytest.raises(RuntimeError, match="could not be confirmed"),
+        ):
+            backend.stop(strict_reclaim=True)
+
+        exists_mock.assert_not_called()
+        gateway_stop.assert_not_called()
+        assert backend._gateway_preserved_for_reclaim is True
+        assert state.read_text() == saved
+        out = capsys.readouterr().out
+        assert "could not read the existing sandbox record: gateway down" in out
+        assert "Sandbox deletion did not finish" in out
+        assert "Gateway left running with the wedged record for a retry to reclaim" in out
+        assert "Gateway stopped" not in out
+
+    def test_a_strict_run_with_a_working_read_after_a_failed_probe_runs_the_delete(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R13-1: even a failed probe does not skip the bounded record read
+        # under strict: a read that returns a dict proceeds to the delete
+        # flow with its id.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=False),
+            mock.patch(f"{openshell}.sandbox.exists") as exists_mock,
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                return_value={
+                    "id": self._ID,
+                    "name": "ci",
+                    "workspace": "default",
+                    "phase": "Deleting",
+                },
+            ),
+            mock.patch.object(sandbox, "_run", side_effect=self._hung_run),
+            mock.patch.object(sandbox, "time", _fake_time(range(0, 1000, 20))),
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+            mock.patch(
+                f"{openshell}.sandbox.reclaim_stalled_containers",
+                side_effect=RuntimeError("could not reclaim the stalled sandbox's containers"),
+            ) as reclaim,
+            pytest.raises(RuntimeError, match="could not reclaim"),
+        ):
+            backend.stop(strict_reclaim=True)
+
+        exists_mock.assert_not_called()
+        reclaim.assert_called_once_with(self._ID)
+        gateway_stop.assert_not_called()
+        assert backend._gateway_preserved_for_reclaim is True
+        assert state.read_text() == saved
+        out = capsys.readouterr().out
+        assert "the gateway status probe failed; using the bounded record read instead" in out
+
+    def test_a_plain_standalone_run_with_a_dead_probe_tears_down_unchanged(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # R13-1: neither strict nor preserved, today's behavior is kept
+        # byte-identical: a False status probe means no sandbox work at
+        # all, the identity is cleared and the gateway is torn down.
+        backend, state, saved = self._make_backend(tmp_path, monkeypatch)
+        openshell = "agentic_ci.backends.openshell"
+
+        with (
+            mock.patch(f"{openshell}.gateway.is_running", return_value=False),
+            mock.patch(f"{openshell}.sandbox.exists") as exists_mock,
+            mock.patch(f"{openshell}.sandbox.record") as record_mock,
+            mock.patch(f"{openshell}.sandbox.delete") as delete_mock,
+            mock.patch(f"{openshell}.gateway.stop") as gateway_stop,
+        ):
+            backend.stop()
+
+        exists_mock.assert_not_called()
+        record_mock.assert_not_called()
+        delete_mock.assert_not_called()
+        gateway_stop.assert_called_once_with()
+        assert not state.exists()
+        assert backend._gateway_preserved_for_reclaim is False
+        out = capsys.readouterr().out
+        assert "No sandbox to stop" in out
+        assert "Gateway stopped" in out
 
 
 GO = SandboxProfile(toolchains={"go": "auto", "shfmt": "3.12.0"})
@@ -1648,6 +4131,16 @@ class TestToolchainProvisioning:
             mock.patch(f"{openshell}.sandbox.create") as create,
             mock.patch(f"{openshell}.sandbox.delete") as delete,
             mock.patch(f"{openshell}.sandbox.upload") as upload,
+            # A present, Ready-phase record: reuse proceeds as before.
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                return_value={
+                    "id": "ready-record",
+                    "name": "ci",
+                    "workspace": "default",
+                    "phase": "Ready",
+                },
+            ),
             mock.patch(f"{openshell}.toolchains.provision") as provision,
             _phase_steps() as steps,
             mock.patch.object(backend, "_run_setup_steps") as setup_steps,
@@ -2675,6 +5168,16 @@ class TestSetupSteps:
             mock.patch(f"{openshell}.sandbox.exists", return_value=exists),
             mock.patch(f"{openshell}.sandbox.create") as create,
             mock.patch(f"{openshell}.sandbox.delete"),
+            # A present, Ready-phase record: reuse proceeds as before.
+            mock.patch(
+                f"{openshell}.sandbox.record",
+                return_value={
+                    "id": "ready-record",
+                    "name": "ci",
+                    "workspace": "default",
+                    "phase": "Ready",
+                },
+            ),
             mock.patch(f"{openshell}.sandbox.upload") as upload,
             mock.patch(f"{openshell}.steps.run_step", side_effect=_record_for) as run_step,
             _phase_steps() as steps,

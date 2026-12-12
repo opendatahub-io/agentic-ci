@@ -210,6 +210,17 @@ _VALIDATION_RECORD = "sandbox-validation.json"
 _DISCARD_RECORD = "sandbox-discard.json"
 _TOOLCHAIN_RECORD = "toolchains.json"
 _RUN_RECORDS = (_SETUP_RECORD, _VALIDATION_RECORD, _DISCARD_RECORD, _TOOLCHAIN_RECORD)
+# The driver-orphan note shared by the stalled-deletion recovery in setup()
+# and by stop()'s handler, so the two copies cannot drift: the gateway-spawned
+# compute-driver subprocess handling the cleanup may be orphaned; look for the
+# spawned driver process as well as podman ps. The recovery path reclaims the
+# stalled sandbox's containers before restarting the gateway (see
+# sandbox.reclaim_stalled_containers); stop() attempts the same reclaim on a
+# best-effort basis, logging a failure and never re-raising.
+_STALLED_DELETE_NOTE = (
+    "  The OpenShell compute-driver subprocess the gateway spawned to"
+    " clean up the sandbox may be orphaned; check podman ps."
+)
 
 # The variable an env script line exports.
 _EXPORT_RE = re.compile(r"\s*export\s+([A-Za-z_][A-Za-z0-9_]*)=")
@@ -330,6 +341,13 @@ class OpenShellBackend(Backend):
         # Set when the sandbox left the agent phase and has not been switched
         # back successfully; run() switches it before anything else then.
         self._agent_phase_pending = False
+        # Once a strict stop() could not confirm the reclaim, the wedged
+        # gateway is the only surviving attribution of the leftovers (the
+        # identity file stores no sandbox id), so later stop() runs keep it
+        # running until a reclaim confirms the leftovers are gone. The
+        # success paths of stop() (a reclaim that reports, a confirmed
+        # not-found record, a clean delete, "No sandbox to stop") clear it.
+        self._gateway_preserved_for_reclaim = False
         # Loaded from the saved identity on first use when this backend did
         # not create the sandbox itself.
         self._main_process: sandbox.MainProcess | None = None
@@ -370,13 +388,30 @@ class OpenShellBackend(Backend):
         provider.validate_credentials(auth_mode, env)
         credential = provider.credential_fingerprint(auth_mode, env)
 
+        if self._gateway_preserved_for_reclaim:
+            # An earlier run could not confirm the reclaim, so it kept the
+            # wedged gateway running as the only attribution of the
+            # leftovers (the identity file stores no sandbox id). Confirm
+            # it is gone before anything else: the strict stop is exactly
+            # the form the flag documents, so it reuses that path rather
+            # than duplicating it. It either confirms the leftovers are
+            # gone (clearing the flag; setup then continues normally) or
+            # preserves the gateway and raises, aborting this run too.
+            # Reaching the branches below with the flag still set would
+            # risk a fresh sandbox created over untracked leftovers, so
+            # they are only reached once the confirmation clears it.
+            log.section("A previous run left unconfirmed containers; confirming before this run")
+            self.stop(strict_reclaim=True)
+
         if gateway.is_running() and not gateway.config_is_current():
             # The gateway reads gateway.toml only at startup, so a running
             # gateway would keep creating sandboxes with the old supervisor
             # and sandbox runtime images. Tear down the sandbox and gateway
-            # so the new config takes effect.
+            # so the new config takes effect. This path continues to a new
+            # gateway and a new sandbox, so unconfirmed leftovers must abort
+            # it; standalone stop() keeps the best-effort contract.
             log.section("OpenShell gateway config changed; restarting gateway")
-            self.stop()
+            self.stop(strict_reclaim=True)
 
         if not gateway.is_running():
             log.section("Starting OpenShell gateway")
@@ -406,6 +441,26 @@ class OpenShellBackend(Backend):
             profile_updated = provider.ensure_auth_mode_profile(auth_mode)
 
         if sandbox_exists:
+            # Read the record once, tolerantly: a pre-wedged record in
+            # phase Deleting must not be reused (the reuse probe is a no-op
+            # without a profile), and the id is needed before the delete.
+            # A read failure is tolerated: the reuse decision then follows
+            # the identity as before, and the stall path fails closed
+            # without the id. A spawn-level OSError (PermissionError,
+            # EAGAIN, ENOMEM) is a read failure like any other, not an abort.
+            # A successful not-found read is not a read failure: it means the
+            # sandbox is gone (a background deletion finished after exists()
+            # ran), which the reuse gate and the deletion below both honor.
+            record_absent = False
+            try:
+                record = sandbox.record()
+            except (RuntimeError, OSError) as record_err:
+                log.info(f"WARNING: could not read the existing sandbox record: {record_err}")
+                record = None
+            else:
+                record_absent = record is None
+            record_id = sandbox.record_id(record)
+            mid_deletion = sandbox.record_is_deleting(record)
             identity = _load_sandbox_identity()
             if identity is None:
                 raise RuntimeError(
@@ -438,7 +493,17 @@ class OpenShellBackend(Backend):
             identity_matches = (
                 existing_auth_mode == auth_mode and _identity_fields(identity) == expected_identity
             )
-            if identity_matches and main_known and not profile_updated and self._reuse_sandbox():
+            # A successfully-read absence means the sandbox is gone; reuse
+            # would return success with nothing behind it, so the flow must
+            # create instead.
+            if (
+                identity_matches
+                and main_known
+                and not profile_updated
+                and not mid_deletion
+                and not record_absent
+                and self._reuse_sandbox()
+            ):
                 # Toolchains this sandbox already has (by the host's record and
                 # the marker) are skipped.
                 if self._provision_toolchains(_toolchain_records(identity)):
@@ -457,11 +522,90 @@ class OpenShellBackend(Backend):
                 log.section("Provider profile updated; recreating OpenShell sandbox")
             elif identity_matches and not main_known:
                 log.section("Sandbox has no recorded main process; recreating OpenShell sandbox")
+            elif identity_matches and mid_deletion:
+                log.section("Sandbox is mid-deletion; recreating OpenShell sandbox")
             elif identity_matches:
                 log.section("Sandbox could not be reused; recreating OpenShell sandbox")
             else:
                 log.section("Sandbox identity changed; recreating OpenShell sandbox")
-            sandbox.delete()
+            if record_absent:
+                # The record is confirmed gone (the bounded read above
+                # succeeded and reported not-found): the deletion already
+                # finished, so there is nothing to delete and nothing to
+                # attribute. Skip the delete and the reclaim entirely and
+                # proceed directly to provider handling and a fresh create.
+                log.info("  The sandbox is gone; creating a fresh one")
+            else:
+                # Capture the record's id before the deletion. A concurrent
+                # process can recreate a sandbox named 'ci' at any time during
+                # the delete wait, so the reclaim must target the record that
+                # existed before the delete, never whatever the name resolves to
+                # later. The record was read at the top of this block; a failed
+                # or id-less read left record_id None, and the flow below then
+                # fails closed at the stall instead of guessing.
+                try:
+                    sandbox.delete()
+                except RuntimeError as err:
+                    # self.stop() is not reused here: it calls sandbox.delete()
+                    # first, which would run a full delete attempt again (up to
+                    # its 60s accept bound plus its 60s wait) before the same
+                    # gateway restart.
+                    # Only RuntimeError is caught, deliberately. A record already
+                    # in phase "Deleting" is idempotently accepted by the gateway
+                    # (openshell-server's delete_sandbox_inner maps
+                    # BeginDelete::AlreadyDeleting to DeletionOutcome::Accepted),
+                    # so a pre-wedged record enters the same delete-wait and
+                    # raises the same RuntimeError. A CalledProcessError from the
+                    # initial delete command is a different failure family
+                    # (gateway not running, sandbox-not-found race, workspace
+                    # authz) where a gateway restart is not the remedy.
+                    log.info(f"Sandbox deletion did not finish: {err}\n{_STALLED_DELETE_NOTE}")
+                    if record_id is None:
+                        # The id could not be captured before the delete, so
+                        # nothing can be attributed to the stalled sandbox: fail
+                        # closed with no gateway restart and no new sandbox over
+                        # untracked leftovers.
+                        log.info(
+                            "  The sandbox id could not be captured before the"
+                            " delete; the cleanup cannot be confirmed"
+                        )
+                        # The automatic backstop stop() then retries the
+                        # delete and reclaim instead of tearing the record away.
+                        self._gateway_preserved_for_reclaim = True
+                        raise RuntimeError(
+                            "sandbox deletion did not finish and the sandbox id could"
+                            " not be captured before the delete; the cleanup cannot"
+                            " be confirmed and the containers cannot be attributed"
+                            " to the stalled sandbox"
+                        ) from err
+                    # Stop and remove the stalled sandbox's containers before the
+                    # gateway restart. Fail closed: a RuntimeError here propagates
+                    # out of setup(), so no new sandbox is created over untracked
+                    # leftovers.
+                    # The flag is set BEFORE the call and cleared once the
+                    # reclaim confirms the leftovers are gone, because the
+                    # skill session's backstop catches BaseException from
+                    # setup() (a KeyboardInterrupt during the reclaim is a
+                    # supported path) and then calls stop(): with the flag
+                    # set, that stop() retries the delete and reclaim instead
+                    # of tearing the record away on its own failure.
+                    self._gateway_preserved_for_reclaim = True
+                    reclaimed = sandbox.reclaim_stalled_containers(record_id)
+                    self._gateway_preserved_for_reclaim = False
+                    if reclaimed:
+                        log.info(
+                            "  Stopped and removed the stalled sandbox's containers"
+                            f" by label: {', '.join(reclaimed)}"
+                        )
+                    else:
+                        log.info("  The stalled sandbox left no containers behind.")
+                    log.section("Restarting OpenShell gateway after a stalled sandbox deletion")
+                    gateway.stop()
+                    gateway.start()
+                    # The fresh gateway has no provider record, so the provider
+                    # delete below (gated on *existing_provider*) must not run;
+                    # provider.setup() recreates the provider and its profile.
+                    existing_provider = False
 
         if existing_provider and existing_auth_mode != auth_mode:
             provider.delete()
@@ -1099,31 +1243,315 @@ class OpenShellBackend(Backend):
         finally:
             shutil.rmtree(config_dir, ignore_errors=True)
 
-    def stop(self):
+    def stop(self, *, strict_reclaim: bool = False):
+        """Stop the sandbox and the gateway.
+
+        Standalone callers (the end of a run) keep the best-effort
+        contract: a stalled cleanup is logged and never re-raised, so a
+        finished run's exit code stands. With *strict_reclaim* (used by
+        setup()'s gateway-config-change path, which continues to a new
+        gateway and a new sandbox), a stalled cleanup whose containers
+        cannot be confirmed removed is re-raised instead of only logged.
+
+        Once a strict stop could not confirm the reclaim, the wedged
+        gateway is the only surviving attribution of the leftovers (the
+        identity file stores no sandbox id), so stop() keeps the gateway
+        running until a reclaim confirms the leftovers are gone (see
+        ``_gateway_preserved_for_reclaim``); every success path clears it.
+        """
+        keep_gateway = False
+        # At the top: a strict stop sets this flag when the reclaim cannot
+        # be confirmed, and every later stop() then keeps the gateway
+        # running until a reclaim confirms the leftovers are gone.
+        preserved = self._gateway_preserved_for_reclaim
+        strict_or_preserved = strict_reclaim or preserved
         try:
-            if gateway.is_running() and sandbox.exists():
-                try:
-                    sandbox.delete()
-                except RuntimeError as err:
-                    # A stalled cleanup must not flip a finished run's exit
-                    # code. The gateway is stopped right below either way,
-                    # so its record of the sandbox goes with it and the next
-                    # setup() starts from a fresh gateway: the sandbox's
-                    # containers, if still running, are then untracked and
-                    # no later stop can remove them.
-                    log.info(
-                        f"Sandbox deletion did not finish: {err}\n"
-                        "  Leftover sandbox containers may remain; check podman ps."
-                    )
+            probe_failed = False
+            # A probe that could not run (or whose output could not be
+            # decoded) confirms nothing, for either mode: it is never read
+            # as a dead gateway. The strict/preserved paths route it to the
+            # bounded record read below; a plain standalone stop keeps the
+            # identity, the gateway and the record untouched, because
+            # erasing the identity or tearing the gateway down on a guess
+            # is exactly the unattributable-leftovers outcome, and a later
+            # run can confirm and clean up safely.
+            probe_unconfirmed = False
+            try:
+                gateway_up = gateway.is_running()
+            except (OSError, UnicodeDecodeError):
+                probe_unconfirmed = True
+                gateway_up = True
+            if probe_unconfirmed and not strict_or_preserved:
+                log.info(
+                    "WARNING: the OpenShell gateway state could not be"
+                    " probed; keeping the sandbox identity and the gateway"
+                    " for a later run to confirm"
+                )
+                keep_gateway = True
+            if not gateway_up and strict_or_preserved:
+                # is_running() returned False: on the limping gateway the
+                # preserved flow exists for, a False answer is at its most
+                # plausible a failed probe, so tearing the gateway down
+                # here would destroy the wedged record the preserve exists
+                # to protect; the bounded, signature-checked record read is
+                # the gate instead.
+                probe_failed = True
+                gateway_up = True
+            if probe_unconfirmed:
+                probe_failed = True
+            if gateway_up and not keep_gateway:
+                if strict_or_preserved:
+                    # Strict and flag-honoring runs decide with the bounded,
+                    # signature-checked record read (the same one setup()
+                    # uses): exists() treats any failed get as absence, and
+                    # under these paths an unconfirmed read must keep the
+                    # gateway instead of cleaning the identity and tearing
+                    # it down.
+                    try:
+                        record = sandbox.record()
+                    except (RuntimeError, OSError) as record_err:
+                        # A spawn-level OSError (PermissionError, EAGAIN,
+                        # ENOMEM) is an unconfirmed read like any other.
+                        log.info(
+                            f"WARNING: could not read the existing sandbox record: {record_err}"
+                        )
+                        # An unconfirmed read is not yet a preserve or an
+                        # abort: delete() returns success only when its own
+                        # poll loop sees the not-found signature, so a
+                        # successful delete is a confirmation of absence.
+                        # Attempt the bounded delete with no id (no reclaim
+                        # is possible without one). A CalledProcessError from
+                        # the delete command is a different failure family
+                        # (a dead gateway, a delete race, workspace authz)
+                        # and propagates, like everywhere else.
+                        keep_gateway = self._delete_and_reclaim(
+                            record_id=None,
+                            record_gone=False,
+                            strict_reclaim=strict_reclaim,
+                            preserved=preserved,
+                            unconfirmed_read=record_err,
+                        )
+                    else:
+                        if probe_failed:
+                            log.info(
+                                "WARNING: the gateway status probe failed;"
+                                " using the bounded record read instead"
+                            )
+                        if record is None:
+                            # Confirmed gone (the not-found signature), like
+                            # the delete flow's read: the sandbox is gone, so
+                            # the identity is cleared like every other stop
+                            # path and teardown proceeds.
+                            self._no_sandbox_to_stop()
+                        else:
+                            # The gate read already ran, so the delete flow
+                            # uses its id and does not read the record again.
+                            keep_gateway = self._delete_and_reclaim(
+                                record_id=sandbox.record_id(record),
+                                record_gone=False,
+                                strict_reclaim=strict_reclaim,
+                                preserved=preserved,
+                            )
                 else:
-                    _clear_sandbox_identity()
-                    log.section("Sandbox deleted")
-            else:
-                _clear_sandbox_identity()
-                log.section("No sandbox to stop")
+                    # exists() stays the best-effort gate: its boolean
+                    # tolerance is part of the standalone contract, while
+                    # the strict and preserved paths above need the bounded,
+                    # signature-checked record read.
+                    if sandbox.exists():
+                        # Capture the record's id before the deletion; see setup().
+                        # A capture failure other than the not-found signature must
+                        # not abort the pre-delete flow: log it, keep record_id
+                        # None, and let the handler below deal with it if the delete
+                        # stalls. The not-found signature means the deletion
+                        # finished after all.
+                        record_gone = False
+                        try:
+                            record = sandbox.record()
+                        except (RuntimeError, OSError) as record_err:
+                            # A spawn-level OSError (PermissionError, EAGAIN,
+                            # ENOMEM) must not escape stop() either: stop() runs
+                            # unguarded at the very end of the run (cli.py), and an
+                            # escaping exception would mask the agent's exit code.
+                            log.info(
+                                f"WARNING: could not read the existing sandbox record: {record_err}"
+                            )
+                            record = None
+                        else:
+                            record_gone = record is None
+                        keep_gateway = self._delete_and_reclaim(
+                            record_id=sandbox.record_id(record),
+                            record_gone=record_gone,
+                            strict_reclaim=False,
+                            preserved=False,
+                        )
+                    else:
+                        self._no_sandbox_to_stop()
+            elif not keep_gateway and not gateway_up:
+                self._no_sandbox_to_stop()
         finally:
-            gateway.stop()
-            log.section("Gateway stopped")
+            # keep_gateway is the signal for the paths that preserve inline;
+            # the flag covers the paths that preserve by raising out of the
+            # delete flow (the raise skips the keep_gateway assignment).
+            if keep_gateway or self._gateway_preserved_for_reclaim:
+                # Tearing the gateway down would destroy the only record of
+                # the id and make the leftovers permanently unattributable; a
+                # retry setup() then takes the mid-deletion path and attempts
+                # the reclaim again. The standalone best-effort backstop that
+                # runs at the end of the run honors the same flag instead of
+                # tearing the gateway down: it no longer destroys the record
+                # the strict stop preserved, and keeps trying until a reclaim
+                # confirms the leftovers are gone.
+                log.section("Gateway left running with the wedged record for a retry to reclaim")
+            else:
+                gateway.stop()
+                log.section("Gateway stopped")
+
+    def _no_sandbox_to_stop(self):
+        _clear_sandbox_identity()
+        self._gateway_preserved_for_reclaim = False
+        log.section("No sandbox to stop")
+
+    def _delete_and_reclaim(
+        self,
+        *,
+        record_id: str | None,
+        record_gone: bool,
+        strict_reclaim: bool,
+        preserved: bool,
+        unconfirmed_read: BaseException | None = None,
+    ) -> bool:
+        """Delete the sandbox and handle a stalled cleanup; return keep_gateway.
+
+        *record_gone* (the not-found signature at the pre-delete read) means
+        the deletion finished after all; the delete is not attempted at all
+        and the identity is cleared like every other stop path. *record_id*
+        is what the reclaim attributes the leftover containers to. *preserved*
+        is the value of
+        ``_gateway_preserved_for_reclaim`` at the top of the calling stop():
+        a standalone run honoring a preserve an earlier strict stop recorded
+        keeps the gateway on an unconfirmable failure instead of tearing it
+        down (a strict run additionally re-raises). *unconfirmed_read* is
+        the error of a pre-delete record read that failed (set only on the
+        path where the read failed and the delete ran without an id): a
+        stalled delete then reaches the same unconfirmable-capture outcome
+        an unconfirmed read used to give directly: a strict run raises the
+        'could not be confirmed' error chained from the read failure, a
+        flag-honoring standalone run preserves the gateway without
+        re-raising. A successful delete confirms absence in both cases. A
+        CalledProcessError from the delete command is a different failure
+        family and propagates unchanged.
+        """
+        keep_gateway = False
+        if record_gone:
+            # The pre-delete read already reported the not-found
+            # signature, so the deletion finished after all. Deleting a
+            # confirmed-absent record would surface the CLI's not-found
+            # error as a CalledProcessError - a different failure family
+            # that stop() deliberately does not swallow - so confirmed
+            # absence is handled without a delete, mirroring setup()'s
+            # confirmed-absence routing.
+            _clear_sandbox_identity()
+            self._gateway_preserved_for_reclaim = False
+            log.info("  The sandbox record is gone: the deletion finished after the wait deadline.")
+            return keep_gateway
+        try:
+            sandbox.delete()
+        except RuntimeError as err:
+            # A stalled cleanup must not flip a finished run's exit
+            # code. On the standalone paths the gateway is stopped
+            # right below, so its record of the sandbox goes with it
+            # and the next setup() starts from a fresh gateway; with
+            # strict_reclaim, the gateway is kept running instead (see
+            # the finally below) so the wedged record stays available
+            # for a retry to reclaim. While the gateway is still
+            # running and still serves the record, attempt the same
+            # reclaim the setup() recovery path runs: with
+            # strict_reclaim (setup()'s config-change path, which
+            # continues to a new gateway and a new sandbox), an
+            # unconfirmed reclaim is re-raised instead of only
+            # logged; standalone stop() honoring the preserved flag
+            # keeps the gateway without re-raising, and a plain
+            # standalone run keeps the best-effort contract: a failure
+            # is logged, never re-raised.
+            log.info(f"Sandbox deletion did not finish: {err}\n{_STALLED_DELETE_NOTE}")
+            if record_id is None:
+                log.info(
+                    "  Reclaim attempt in stop() failed: the sandbox id"
+                    " could not be captured before the delete;"
+                    " the cleanup cannot be confirmed"
+                )
+                log.info("  Leftover sandbox containers may remain untracked")
+                if strict_reclaim or preserved:
+                    keep_gateway = True
+                    self._gateway_preserved_for_reclaim = True
+                    if strict_reclaim:
+                        if unconfirmed_read is not None:
+                            # The pre-delete read failed, so the delete ran
+                            # without an id and stalled: absence is still
+                            # unconfirmable, the same outcome the read
+                            # failure used to give directly.
+                            raise RuntimeError(
+                                "the OpenShell sandbox state could not be confirmed; the"
+                                " cleanup cannot be confirmed and the containers cannot be"
+                                " attributed to the stalled sandbox"
+                            ) from unconfirmed_read
+                        raise RuntimeError(
+                            "sandbox deletion did not finish and the sandbox id"
+                            " could not be captured before the delete; the"
+                            " cleanup cannot be confirmed and the containers"
+                            " cannot be attributed to the stalled sandbox"
+                        ) from err
+                    # A standalone run honoring the preserved flag keeps the
+                    # gateway instead of tearing it down: the wedged record is
+                    # the only surviving attribution of the leftovers.
+            else:
+                # Record the preserve BEFORE the reclaim, mirroring the
+                # direct path in setup(): an interrupt (BaseException)
+                # during the call skips the handlers below, and stop()'s
+                # finally must then keep the gateway instead of tearing
+                # it down with the cleanup unconfirmed. The confirmation
+                # path clears it.
+                self._gateway_preserved_for_reclaim = True
+                try:
+                    reclaimed = sandbox.reclaim_stalled_containers(record_id)
+                # OSError (e.g. PermissionError from the podman calls)
+                # must not escape stop() either: stop() runs unguarded
+                # at the very end of the run (cli.py), and an escaping
+                # exception would mask the agent's exit code.
+                except (RuntimeError, OSError) as reclaim_err:
+                    log.info(f"  Reclaim attempt in stop() failed: {reclaim_err}")
+                    log.info("  Leftover sandbox containers may remain untracked")
+                    if strict_reclaim or preserved:
+                        keep_gateway = True
+                        self._gateway_preserved_for_reclaim = True
+                        if strict_reclaim:
+                            raise
+                        # A standalone run honoring the preserved flag keeps
+                        # the gateway so a retry can attribute the leftovers;
+                        # no re-raise: the run's exit code stands.
+                    else:
+                        # A plain standalone run keeps the best-effort
+                        # contract: the unconditional pre-set above does
+                        # not apply, so clear it and let teardown proceed.
+                        self._gateway_preserved_for_reclaim = False
+                else:
+                    # The reclaim reported, so the leftovers are confirmed
+                    # attributed (removed, or none): a preserve recorded by
+                    # an earlier strict stop is satisfied, and teardown
+                    # proceeds.
+                    self._gateway_preserved_for_reclaim = False
+                    if reclaimed:
+                        log.info(
+                            "  Stopped and removed the stalled sandbox's containers"
+                            f" by label: {', '.join(reclaimed)}"
+                        )
+                    else:
+                        log.info("  The stalled sandbox left no containers behind.")
+        else:
+            _clear_sandbox_identity()
+            self._gateway_preserved_for_reclaim = False
+            log.section("Sandbox deleted")
+        return keep_gateway
 
     def _clear_workdir_parts(self, parts: tuple[str, ...]) -> bool:
         """Also remove the file from the sandbox's copy of the workdir.

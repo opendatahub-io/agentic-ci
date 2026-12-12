@@ -14,6 +14,71 @@ from agentic_ci import log
 GATEWAY_PORT = 17670
 _GATEWAY_DB_PATH: str | None = None
 
+
+def _driver_socket() -> str:
+    """Resolve the podman socket the gateway's compute driver uses.
+
+    Mirrors the precedence the driver applies (the openshell container
+    runtime's socket_candidates): ``OPENSHELL_PODMAN_SOCKET`` verbatim,
+    then ``$XDG_RUNTIME_DIR/podman/podman.sock``, then
+    ``/run/user/<uid>/podman/podman.sock``. Fixed when the gateway process
+    starts.
+
+    The record is the resolver's first candidate, the driver may fall
+    through to a later candidate when it is unresponsive, and the
+    divergence surfaces as a fail-closed reclaim failure, not a
+    wrong-store success.
+    """
+    sock = os.environ.get("OPENSHELL_PODMAN_SOCKET")
+    if sock:
+        return sock
+    xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    return f"{xdg}/podman/podman.sock"
+
+
+def _driver_socket_path() -> str:
+    return os.path.join(os.path.expanduser("~/.local/state/openshell"), "podman-socket")
+
+
+def _record_driver_socket() -> None:
+    """Record the socket the running gateway's compute driver resolved.
+
+    The driver fixes its podman socket when the gateway process starts, and
+    it can differ from the one start() spawns: start() always launches the
+    podman service on the XDG default socket, while the driver honors
+    ``OPENSHELL_PODMAN_SOCKET`` first. The file records the driver's socket,
+    not the service start() manages (a pre-existing quirk, out of scope to
+    change). The reclaim path reads it via :func:`driver_socket`, so a
+    changed environment between runs cannot redirect it to another store.
+    """
+    path = _driver_socket_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(_driver_socket() + "\n")
+
+
+def driver_socket() -> str | None:
+    """Return the socket the running gateway's compute driver resolved, or None.
+
+    Reads the record start() wrote; None when it is missing or unreadable
+    (the gateway state was cleaned, or the gateway was started by an older
+    agentic-ci). Callers must fail closed rather than fall back to the live
+    environment. Only the trailing newline the writer appends is removed, so
+    a recorded path with surrounding whitespace round-trips exactly; a
+    record that is empty after that newline is removed is treated as
+    missing. A record containing invalid UTF-8 reads as None as well.
+    """
+    try:
+        # newline="" keeps \r endings from being translated, and removesuffix
+        # removes at most the one newline the writer appends, where rstrip
+        # would eat every trailing newline; both would change the path.
+        with open(_driver_socket_path(), newline="") as f:
+            sock = f.read().removesuffix("\n")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return sock or None
+
+
 # Oldest OpenShell release agentic-ci drives: gateway.toml schema version 2,
 # `sandbox provider attach|detach --wait`, provider profiles with
 # `refresh_before` durations and the trusted host gateway default that lets
@@ -68,6 +133,13 @@ def is_running():
             return False
         return "No gateway configured" not in result.stdout
     except (FileNotFoundError, subprocess.TimeoutExpired):
+        # The two families this probe has always swallowed: a missing CLI
+        # and a probe that ran too long both answer False, the contract
+        # gateway.start()'s readiness loop and both stop() paths were built
+        # on. Spawn-level OSErrors and undecodable output are deliberately
+        # NOT in this clause: they mean the probe cannot say either way, so
+        # they propagate to the caller guards that must not read an
+        # unconfirmed probe as a down gateway.
         return False
 
 
@@ -146,6 +218,9 @@ def start():
             delete=False,
         )
         database_url = _create_database_url(state_dir)
+        # Record the driver's socket before the gateway starts: it is
+        # resolved once here and fixed for the lifetime of the process.
+        _record_driver_socket()
         subprocess.Popen(
             [
                 "openshell-gateway",
@@ -205,9 +280,47 @@ def stop():
             print(f"  gateway remove: {result.stderr.strip()}", flush=True)
     except (FileNotFoundError, subprocess.TimeoutExpired):
         pass
-    _kill_gateway()
+    killed = _kill_gateway()
     _remove_database()
+    # The driver-socket record documents the podman store the gateway's
+    # driver resolved, and the reclaim resolves the wedged sandbox's
+    # containers through it (sandbox.py reads it via driver_socket()).
+    # A gateway that was never signaled stays alive with the record its
+    # start() wrote, and its next reclaim then cannot resolve the store:
+    # the record is its attribution. Drop it only once the gateway is
+    # confirmed down: the kill short-circuits the probe (a confirmed kill
+    # needs no second confirmation), and only an unconfirmed kill
+    # consults the (possibly lying) post-attempt status check, where a
+    # failed probe reads as down, matching stop()'s best-effort contract.
+    # A spawn-level OSError from that probe is the same read failure as
+    # anywhere else: never an abort (stop() runs unguarded at the end of
+    # the run), always falling through to the podman service teardown,
+    # and it confirms nothing about the gateway, so the record stays.
+    try:
+        unconfirmed_alive = not killed and is_running()
+    except (OSError, UnicodeDecodeError):
+        pass
+    else:
+        if not unconfirmed_alive:
+            _remove_driver_socket_record()
     _kill_podman_service()
+
+
+def _remove_driver_socket_record():
+    """Remove the podman-socket record file start() wrote, best effort.
+
+    The record belongs to the last start(), and after the gateway that
+    wrote it is gone a stale record can only mislead the reclaim, so
+    stop() drops it (the missing-record case is already fail-closed).
+    Any unlink error (EACCES, a directory at the path, anything else) is
+    swallowed too: stop() runs unguarded at the end of the run (cli.py),
+    and an escaping exception would mask the agent's exit code and skip
+    the podman-service teardown after it.
+    """
+    try:
+        os.remove(_driver_socket_path())
+    except OSError:
+        pass
 
 
 def _remove_database():
@@ -225,7 +338,12 @@ def _remove_database():
 
 
 def _kill_gateway():
-    """Kill the gateway process listening on GATEWAY_PORT."""
+    """Kill the gateway process listening on GATEWAY_PORT.
+
+    Return True when the ss lookup found and signaled the process,
+    False otherwise (no match, or the lookup itself failed): the
+    caller drops the driver-socket record only after a confirmed kill.
+    """
     try:
         result = subprocess.run(
             ["ss", "-tlnp"],
@@ -241,9 +359,10 @@ def _kill_gateway():
                 pid = int(match.group(1))
                 os.kill(pid, signal.SIGTERM)
                 _wait_for_pid(pid, timeout=10)
-                return
+                return True
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         pass
+    return False
 
 
 def _kill_podman_service():

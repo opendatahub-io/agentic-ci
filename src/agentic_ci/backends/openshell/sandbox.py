@@ -10,10 +10,12 @@ import tempfile
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from urllib.parse import quote
 
 import yaml
 
 from agentic_ci import log
+from agentic_ci.backends.openshell import gateway
 from agentic_ci.backends.openshell.policy import (
     BASE_POLICY,
     EGRESS_PHASES,
@@ -70,7 +72,7 @@ _ALLOWED_IP_OPTION = "allowed-ip="
 
 
 def _run(args, **kwargs):
-    """Run an openshell command with logging."""
+    """Run a CLI command (openshell, or host podman for the reclaim path) with logging."""
     log.detail("exec", " ".join(args))
     return subprocess.run(args, **kwargs)
 
@@ -1062,6 +1064,12 @@ def exec_cmd_streaming(cmd):
 # the sandbox to disappear; the sandbox-recreation path in the backend
 # deletes the provider right after, and stop() reports the sandbox deleted.
 _DELETE_WAIT_SECONDS = 60.0
+# The initial delete RPC awaits the compute driver, so it can hang the
+# same way a poll can; bound it too. Generous, because the accept
+# legitimately waits on containers stopping. A bound on the CLI call, not
+# a stall verdict: on a timeout delete() falls through to the wait loop,
+# which confirms whether the cleanup is progressing.
+_DELETE_ACCEPT_TIMEOUT_SECONDS = 60.0
 _DELETE_POLL_SECONDS = 1.0
 # Each poll is bounded so a hung gateway cannot block the wait past its
 # deadline.
@@ -1077,10 +1085,21 @@ _SANDBOX_NOT_FOUND = b"sandbox not found"
 
 def delete():
     """Delete the sandbox and wait for the gateway to finish the cleanup."""
-    _run(
-        ["openshell", "sandbox", "delete", SANDBOX_NAME],
-        check=True,
-    )
+    accept_timed_out = False
+    try:
+        _run(
+            ["openshell", "sandbox", "delete", SANDBOX_NAME],
+            check=True,
+            timeout=_DELETE_ACCEPT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        # A hung accept is not itself a stall: the gateway may have taken
+        # the deletion anyway (a slow-but-healthy accept under load), or
+        # the RPC never went through. The wait loop below is the single
+        # stall oracle: if the record disappears, the deletion finished;
+        # if it stays present, the wait ends with the same stall-family
+        # RuntimeError the setup() recovery catches.
+        accept_timed_out = True
     deadline = time.monotonic() + _DELETE_WAIT_SECONDS
     last = "the sandbox was still present"
     while True:
@@ -1108,7 +1127,323 @@ def delete():
         if time.monotonic() >= deadline:
             break
         time.sleep(_DELETE_POLL_SECONDS)
-    raise RuntimeError(
+    # Naming a hung initial delete keeps the message's wall-clock story
+    # honest: with it, delete() spent its accept bound before the wait.
+    message = (
         f"sandbox {SANDBOX_NAME} deletion did not finish within "
         f"{_DELETE_WAIT_SECONDS:g}s; last poll: {last}"
     )
+    if accept_timed_out:
+        message += (
+            f" (the initial delete command also did not return within"
+            f" {_DELETE_ACCEPT_TIMEOUT_SECONDS:g}s)"
+        )
+    raise RuntimeError(message)
+
+
+# The podman label the OpenShell podman compute driver applies to every
+# container it runs for a sandbox (openshell-core driver_utils.rs); the
+# sandbox id identifies its containers exactly.
+_SANDBOX_ID_LABEL = "openshell.ai/sandbox-id"
+# One bounded query against a limping gateway.
+_RECLAIM_GET_TIMEOUT_SECONDS = 30.0
+# rm -f stops containers first, so this bound covers a slow stop too.
+_RECLAIM_PODMAN_TIMEOUT_SECONDS = 60.0
+# A nonzero `podman ps` exit is transient until proven otherwise: retry it
+# this many times in total, with a short wait between attempts, like
+# delete()'s polls tolerate transient errors. A ps that hangs or a missing
+# podman binary is not a blip and is never retried.
+_RECLAIM_RETRY_ATTEMPTS = 3
+_RECLAIM_RETRY_SECONDS = 2.0
+
+
+def _decode(output) -> str:
+    """Decode a captured subprocess stream (bytes or str) to text."""
+    if output is None:
+        return ""
+    if isinstance(output, bytes):
+        return output.decode("utf-8", "replace")
+    return str(output)
+
+
+def _podman_url_args() -> list[str]:
+    """Return podman CLI args pinning the service socket the reclaim path talks to.
+
+    The OpenShell podman compute driver resolves its connection with
+    ``OPENSHELL_PODMAN_SOCKET`` first, then the XDG default rootless socket
+    (``$XDG_RUNTIME_DIR/podman/podman.sock``, falling back to
+    ``/run/user/<uid>``), all fixed when the gateway process started. The
+    reclaim must query the store the running gateway's driver uses, so the
+    socket is read from the gateway's own record (written by
+    :func:`gateway.start`), never from the current environment: a user
+    shell's ``CONTAINER_CONNECTION`` or a changed ``XDG_RUNTIME_DIR`` must
+    not redirect the reclaim to another store, where the stalled sandbox's
+    containers are invisible and their names could be reused. When the
+    gateway state has no recorded socket, fail closed.
+
+    The record is the resolver's first candidate, the driver may fall
+    through to a later candidate when it is unresponsive, and the divergence
+    surfaces as a fail-closed reclaim failure, not a wrong-store success.
+
+    The path is percent-encoded in the URL: the compute driver dials the
+    recorded path literally, while the podman CLI decodes URL escapes in
+    ``--url``, so a raw path containing ``%xx`` would be dialed at the
+    decoded path instead of the driver's socket.
+    """
+    sock = gateway.driver_socket()
+    if sock is None:
+        raise RuntimeError(
+            "could not determine the podman store the gateway's compute driver uses;"
+            " the gateway state has no recorded socket"
+        )
+    return ["--url", f"unix://{quote(sock, safe='/')}"]
+
+
+def record() -> dict | None:
+    """Return the *SANDBOX_NAME* sandbox record, or None when it is gone.
+
+    One ``openshell sandbox get`` call, returning the parsed JSON object.
+    The gateway still serves ``sandbox get`` while the record sits in phase
+    Deleting, so the stalled-deletion recovery can read the id and the phase
+    from it before the delete. Fail closed on any failure: the caller must
+    not guess which containers belong to the stalled sandbox. The one
+    exception is the not-found stderr signature: when the get reports
+    ``sandbox not found`` the deletion finished after all (the wait deadline
+    in :func:`delete` expired but the cleanup completed on its own), and
+    there is no record to identify containers against, so None is returned.
+    Every other failure raises the RuntimeError family.
+    """
+    try:
+        result = _run(
+            ["openshell", "sandbox", "get", SANDBOX_NAME, "-o", "json"],
+            capture_output=True,
+            timeout=_RECLAIM_GET_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as err:
+        raise RuntimeError(
+            f"could not read the OpenShell sandbox record for sandbox {SANDBOX_NAME}:"
+            f" the get command timed out after {_RECLAIM_GET_TIMEOUT_SECONDS:g}s;"
+            " refusing to guess which containers belong to it"
+        ) from err
+    except FileNotFoundError as err:
+        raise RuntimeError(
+            f"could not read the OpenShell sandbox record for sandbox {SANDBOX_NAME}:"
+            " the openshell CLI is not installed or not on PATH;"
+            " refusing to guess which containers belong to it"
+        ) from err
+    if result.returncode != 0:
+        stderr = _decode(result.stderr)
+        if _SANDBOX_NOT_FOUND.decode() in stderr:
+            return None
+        reason = stderr.strip() or f"exit status {result.returncode}"
+        raise RuntimeError(
+            f"could not read the OpenShell sandbox record for sandbox {SANDBOX_NAME}:"
+            f" {reason}; refusing to guess which containers belong to it"
+        )
+    try:
+        record_obj = json.loads(_decode(result.stdout))
+    except json.JSONDecodeError as err:
+        raise RuntimeError(
+            f"could not read the OpenShell sandbox record for sandbox {SANDBOX_NAME}:"
+            f" the get output is not valid JSON ({err});"
+            " refusing to guess which containers belong to it"
+        ) from err
+    if not isinstance(record_obj, dict):
+        raise RuntimeError(
+            f"could not read the OpenShell sandbox record for sandbox {SANDBOX_NAME}:"
+            " the get output is not a JSON object;"
+            " refusing to guess which containers belong to it"
+        )
+    return record_obj
+
+
+def record_id(record: dict | None) -> str | None:
+    """Return the id of *record* when it is a non-empty string, else None.
+
+    Lenient by contract: this serves the tolerant up-front read, where a
+    missing or id-less record does not abort anything. The id is needed
+    only to attribute containers before a stalled deletion is reclaimed, so
+    a missing id means the reclaim fails closed at the stall, never an
+    abort here. Callers that attribute leftovers must treat None as
+    unconfirmable. The id is returned verbatim, without stripping.
+    """
+    if record is None:
+        return None
+    rid = record.get("id")
+    if isinstance(rid, str) and rid.strip():
+        return rid
+    return None
+
+
+def record_is_deleting(record: dict | None) -> bool:
+    """Return True when *record* is a present record in phase Deleting.
+
+    The phase literal belongs to this module, which owns the CLI record
+    contract, so callers ask here instead of spelling it out themselves.
+    """
+    return record is not None and record.get("phase") == "Deleting"
+
+
+def sandbox_id() -> str | None:
+    """Return the id of the *SANDBOX_NAME* sandbox record, or None when it is gone.
+
+    The id of the record :func:`record` reads; see there for the failure
+    contract. A record without a non-empty id raises the RuntimeError family.
+    """
+    record_obj = record()
+    if record_obj is None:
+        return None
+    record_id = record_obj.get("id")
+    if not isinstance(record_id, str) or not record_id.strip():
+        raise RuntimeError(
+            f"could not read the OpenShell sandbox record for sandbox {SANDBOX_NAME}:"
+            " the record has no non-empty id; refusing to guess which containers"
+            " belong to it"
+        )
+    return record_id
+
+
+def _labeled_containers(record_id: str) -> list[tuple[str, str]]:
+    """Return the (id, name) of every container carrying the sandbox id label.
+
+    A nonzero ``podman ps`` exit is retried up to :data:`_RECLAIM_RETRY_ATTEMPTS`
+    times with :data:`_RECLAIM_RETRY_SECONDS` between attempts, like delete()'s
+    polls tolerate transient errors. Timeouts and a missing podman stay
+    fail-fast: a hung ps or a missing binary is not a blip. A persistent
+    nonzero exit after the attempts raises ``RuntimeError``.
+
+    Rows are ``<id><tab><name>`` with ``--no-trunc`` keeping the id whole;
+    the id is what the batched ``podman rm -f`` targets. A row that does not
+    split into exactly two fields on the tab raises ``RuntimeError`` under
+    the could-not-list message.
+    """
+    attempt = 1
+    while True:
+        try:
+            result = _run(
+                [
+                    "podman",
+                    *_podman_url_args(),
+                    "ps",
+                    "-a",
+                    "--no-trunc",
+                    "--filter",
+                    f"label={_SANDBOX_ID_LABEL}={record_id}",
+                    "--format",
+                    "{{.ID}}\t{{.Names}}",
+                ],
+                capture_output=True,
+                timeout=_RECLAIM_PODMAN_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as err:
+            raise RuntimeError(
+                f"could not list the containers of sandbox {SANDBOX_NAME} (id {record_id}):"
+                f" podman ps timed out after {_RECLAIM_PODMAN_TIMEOUT_SECONDS:g}s"
+            ) from err
+        except FileNotFoundError as err:
+            raise RuntimeError(
+                f"could not list the containers of sandbox {SANDBOX_NAME} (id {record_id}):"
+                " podman is not installed or not on PATH"
+            ) from err
+        if result.returncode == 0:
+            containers = []
+            for row in _decode(result.stdout).splitlines():
+                if not row.strip():
+                    continue
+                parts = row.split("\t")
+                if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+                    log.detail(
+                        f"podman ps for sandbox {SANDBOX_NAME}",
+                        "printed a row that is not <id><tab><name>",
+                    )
+                    raise RuntimeError(
+                        f"could not list the containers of sandbox {SANDBOX_NAME}"
+                        f" (id {record_id}): podman ps printed a malformed row"
+                    )
+                containers.append((parts[0].strip(), parts[1].strip()))
+            return containers
+        if attempt >= _RECLAIM_RETRY_ATTEMPTS:
+            reason = _decode(result.stderr).strip() or f"exit status {result.returncode}"
+            raise RuntimeError(
+                f"could not list the containers of sandbox {SANDBOX_NAME} (id {record_id}):"
+                f" podman ps failed: {reason}"
+            )
+        reason = _decode(result.stderr).strip() or f"exit status {result.returncode}"
+        log.detail(
+            f"podman ps for sandbox {SANDBOX_NAME}",
+            f"failed: {reason}; retrying in {_RECLAIM_RETRY_SECONDS:g}s"
+            f" (attempt {attempt}/{_RECLAIM_RETRY_ATTEMPTS})",
+        )
+        time.sleep(_RECLAIM_RETRY_SECONDS)
+        attempt += 1
+
+
+def reclaim_stalled_containers(record_id: str) -> list[str]:
+    """Stop and remove the stalled sandbox's containers before the record is discarded.
+
+    *record_id* is the id of the sandbox record, captured by the caller
+    before the deletion was attempted. The capture happens up front because
+    a concurrent process can recreate a sandbox under the same name at any
+    time during the delete wait; resolving the record by name here would
+    then kill the replacement's containers. A vanished record therefore
+    cannot be discovered by this function: the containers carry the id as
+    the ``openshell.ai/sandbox-id`` podman label, which identifies exactly
+    what the stalled cleanup left behind, and a record that vanished on its
+    own simply yields no labeled containers.
+
+    Fail closed on any step: the caller must not create another sandbox
+    over untracked leftovers. A cleanup that finished its containers but
+    wedged on the record reclaims nothing and proceeds. The list holds the
+    removed containers' names; [] means the stalled sandbox left no
+    containers behind.
+
+    The removal targets container ids, not names: a name freed by a removed
+    container can be reused by a foreign container that does not carry the
+    label, and the confirmation re-list (which filters by label) cannot
+    catch that. The podman-assigned id identifies the container exactly.
+    Names are kept for the log lines, the return value and the survivors
+    message.
+
+    The confirmation re-list is the single fail-closed oracle, mirroring
+    delete()'s wait loop: the batched ``rm -f`` is advisory, not fatal (an
+    id can vanish between the listing and the rm, and ``podman rm -f``
+    errors on missing ids, which is not a cleanup failure), and it is the
+    re-list that decides whether anything is left.
+    """
+    containers = _labeled_containers(record_id)
+    names = [name for _, name in containers]
+    if containers:
+        try:
+            result = _run(
+                # Ids, not names: a freed name can be reused by a foreign
+                # container without the label, which the confirmation
+                # re-list cannot catch.
+                ["podman", *_podman_url_args(), "rm", "-f", *[cid for cid, _ in containers]],
+                capture_output=True,
+                timeout=_RECLAIM_PODMAN_TIMEOUT_SECONDS,
+            )
+        except (subprocess.TimeoutExpired, OSError) as err:
+            # Advisory only: any spawn-level failure (TimeoutExpired, or an
+            # OSError like PermissionError, EAGAIN, ENOMEM or the missing
+            # podman binary) is advisory for the same reason the nonzero
+            # exit is - the confirmation re-list is the oracle, and the
+            # gateway may have finished the containers on its own.
+            log.detail(
+                "podman rm -f",
+                f"{type(err).__name__}; the confirmation re-list decides",
+            )
+        else:
+            if result.returncode != 0:
+                lines = _decode(result.stderr).strip().splitlines()
+                tail = lines[-1].strip() if lines else f"exit status {result.returncode}"
+                log.info(
+                    f"podman rm -f of the stalled sandbox's containers exited with"
+                    f" status {result.returncode}: {tail}; the confirmation re-list decides"
+                )
+    remaining = _labeled_containers(record_id)
+    if remaining:
+        raise RuntimeError(
+            f"could not reclaim the stalled sandbox's containers:"
+            f" still present after removal: {', '.join(name for _, name in remaining)}"
+        )
+    return names
