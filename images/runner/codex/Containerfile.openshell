@@ -12,7 +12,7 @@
 #
 # x86_64 only.
 
-ARG CODEX_BASE_IMAGE=quay.io/aipcc/base-images/agentic/codex:0.166.0@sha256:21dd013212341b41bba6166afc294c16ac93c6e8312866b0309a6f7034faa3b8
+ARG CODEX_BASE_IMAGE=quay.io/aipcc/base-images/agentic/codex:0.172.0@sha256:731d09104fa6862a859f6c497714b450fb41a95c41aa384309073c8e98c8085f
 FROM registry.access.redhat.com/hi/nodejs:26-builder@sha256:ea72ededc5b1ea07a55509a6fc9d1cc047cb5f5cef5f999149cca5a02e1560d1 AS builder
 
 # Setup shim (images/runner/shared/agentic-ci-sandbox-setup.c), compiled
