@@ -121,6 +121,26 @@ class Backend(ABC):
     def stop(self):
         """Tear down the sandbox environment."""
 
+    def stop_quietly(self, note) -> None:
+        """Run :meth:`stop` without letting a teardown failure mask a cancellation.
+
+        Used by the interrupted paths (the CLI's exit-130 teardown and the
+        skill session's KeyboardInterrupt backstop). The OpenShell backend's
+        stop() can surface a ``CalledProcessError`` from its own bounded
+        sandbox delete when the gateway died during a stalled-deletion
+        recovery, and that error must not replace the run's cancellation
+        outcome. The backend keeps its own preserve state for a retry either
+        way, so the error is only reported.
+        """
+        try:
+            self.stop()
+        except (subprocess.CalledProcessError, OSError) as exc:
+            # A spawn-level OSError is in the same family: the openshell
+            # recovery catches (RuntimeError, OSError) everywhere else for
+            # exactly this not-masking reason, and under either error the
+            # backend keeps its preserve state for a retry.
+            note(f"Cleanup after the interrupt failed (non-fatal): {exc}")
+
     def clear_workdir_file(self, relpath: str) -> bool:
         """Remove ``<workdir>/<relpath>`` from the execution environment.
 

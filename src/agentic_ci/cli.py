@@ -140,6 +140,7 @@ def cmd_run(args, backend, harness):
     span_id = None
     start_ns = None
     rc = 1
+    interrupted = False
 
     try:
         if not args.no_otel and harness.supports_otel:
@@ -193,6 +194,7 @@ def cmd_run(args, backend, harness):
         print(flush=True)
         log.section("Interrupted")
         rc = 130
+        interrupted = True
 
     finally:
         end_ns = time.time_ns()
@@ -238,7 +240,13 @@ def cmd_run(args, backend, harness):
                 pass
 
         if not args.keep:
-            backend.stop()
+            if interrupted:
+                # A teardown failure here must not replace the cancellation's
+                # exit code (130); the backend keeps its preserve state for a
+                # retry either way.
+                backend.stop_quietly(log.info)
+            else:
+                backend.stop()
 
     sys.exit(rc)
 
