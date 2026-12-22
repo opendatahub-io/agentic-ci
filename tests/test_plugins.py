@@ -390,12 +390,13 @@ class TestEnablePluginsClaude:
         monkeypatch.setenv("AGENT_TOOL", "claude")
         enable_plugins()
 
-    def test_known_builtins_include_claude_code_2_1_318(self):
+    def test_known_builtins_include_claude_code_2_1_333(self):
         assert set(CLAUDE_BUILTIN_PLUGINS) >= {
             "cc-plugin-agents-md",
             "cc-plugin-plugin-authoring",
             "cc-plugin-privacy",
             "cc-plugin-telemetry",
+            "cc-plugin-verbs",
         }
 
     def test_disables_builtin_plugins(self, monkeypatch, tmp_path):
