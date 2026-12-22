@@ -120,6 +120,48 @@ class TestProcessLine:
         captured = capsys.readouterr()
         assert "Model not found" in captured.out
 
+    def test_error_event_v2_shape(self, capsys):
+        # opencode 2.x puts the message directly on the error object.
+        proc = OpenCodeStreamProcessor(color=False)
+        line = _make_event(
+            "error",
+            error={"type": "provider.no-route", "message": "Model unavailable: foo"},
+        )
+        assert proc.process_line(line) is False
+        proc.flush_errors()
+        captured = capsys.readouterr()
+        assert "Model unavailable: foo" in captured.out
+        assert "provider.no-route" not in captured.out
+
+    def test_error_event_with_non_dict_error(self, capsys):
+        proc = OpenCodeStreamProcessor(color=False)
+        line = _make_event("error", error="boom")
+        assert proc.process_line(line) is False
+        proc.flush_errors()
+        assert "boom" in capsys.readouterr().out
+
+    def test_error_event_with_non_dict_data(self, capsys):
+        proc = OpenCodeStreamProcessor(color=False)
+        line = _make_event("error", error={"data": "oops", "message": "boom"})
+        assert proc.process_line(line) is False
+        proc.flush_errors()
+        assert "boom" in capsys.readouterr().out
+
+    def test_error_generic_only_v2_shape(self, capsys):
+        proc = OpenCodeStreamProcessor(color=False)
+        line = _make_event(
+            "error",
+            error={
+                "type": "server-error",
+                "message": "Unexpected server error. Check server logs for details.",
+            },
+        )
+        proc.process_line(line)
+        proc.flush_errors()
+        captured = capsys.readouterr()
+        assert "Common causes:" in captured.out
+        assert "invalid model name" in captured.out
+
     def test_error_dedup_generic(self, capsys):
         proc = OpenCodeStreamProcessor(color=False)
         specific = _make_event(

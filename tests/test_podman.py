@@ -441,6 +441,31 @@ def test_run_exports_model_and_effort(tmp_path, claude_harness, effort):
         assert cmd[cmd.index(f"AGENT_REASONING_EFFORT={effort}") - 1] == "--env"
 
 
+def test_run_folds_opencode_effort_into_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    backend = PodmanBackend(
+        workdir=str(tmp_path),
+        image="localhost/test:latest",
+        harness=OpenCodeHarness(),
+    )
+
+    with (
+        mock.patch.object(backend, "is_running", return_value=True),
+        mock.patch.object(backend, "_process_stream", return_value=(0, True)),
+        mock.patch.object(backend, "_wait_for_otel_flush"),
+        mock.patch("agentic_ci.backends.podman.subprocess.Popen") as popen,
+        mock.patch(
+            "agentic_ci.backends.podman.subprocess.run",
+            return_value=_subprocess.CompletedProcess([], 0),
+        ),
+    ):
+        backend.run("test", "test-model", effort="high")
+
+    cmd = popen.call_args.args[0]
+    assert cmd[cmd.index("-m") + 1] == "test-model#high"
+    assert "AGENT_REASONING_EFFORT=high" in cmd
+
+
 # Where the Codex runner image installs autofix-triage.
 _SKILL_DIR = (
     "/home/agent-ci/.codex/plugins/cache/opendatahub-skills/autofix-skills/0.1.0/skills/"

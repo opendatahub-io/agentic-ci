@@ -495,7 +495,14 @@ class OpenCodeStreamProcessor:
         if msg_type == "error":
             self._end_text()
             error = msg.get("error", {})
-            error_msg = error.get("data", {}).get("message", str(error))
+            # opencode 1.x nests the message under ``data``; 2.x puts it
+            # directly on the error object.
+            if isinstance(error, dict):
+                data = error.get("data")
+                data_message = data.get("message") if isinstance(data, dict) else None
+                error_msg = data_message or error.get("message") or str(error)
+            else:
+                error_msg = str(error)
             self._errors.append(error_msg)
             return False
 

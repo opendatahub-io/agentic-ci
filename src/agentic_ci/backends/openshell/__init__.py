@@ -1197,6 +1197,7 @@ class OpenShellBackend(Backend):
             extra_args,
             otel_endpoint=otel_endpoint,
             externally_sandboxed=True,
+            effort=effort,
         )
 
         workdir_name = os.path.basename(self.workdir)

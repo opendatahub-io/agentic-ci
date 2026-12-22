@@ -119,6 +119,29 @@ if [[ -s "$TMPDIR_E2E/err.txt" ]]; then
     echo "--- end stderr ---"
 fi
 
+# -- Reasoning effort variant test --------------------------------------------
+# opencode 2.x takes the variant as part of the model (model#variant); a
+# non-default effort exercises that path end to end.
+print_header "=== agentic-ci run: --effort max ==="
+
+WORKDIR="$TMPDIR_E2E/effort"
+mkdir -p "$WORKDIR"
+
+print_step "Running OpenCode with --effort max..."
+RC=0
+agentic-ci run "Reply with only the word pong" \
+    --image "$IMAGE" \
+    --harness opencode \
+    --workdir "$WORKDIR" \
+    --no-otel \
+    --no-streaming \
+    --effort max \
+    > "$TMPDIR_E2E/effort-out.txt" 2>"$TMPDIR_E2E/effort-err.txt" || RC=$?
+
+assert_ok "effort max: container exited successfully" test "$RC" -eq 0
+EFFORT_OUTPUT="$(cat "$TMPDIR_E2E/effort-out.txt" 2>/dev/null)$(cat "$TMPDIR_E2E/effort-err.txt" 2>/dev/null)"
+assert_contains "effort max: reasoning effort is logged" "$EFFORT_OUTPUT" "Reasoning effort.*max"
+
 # Stop the container before the next test
 agentic-ci stop --harness opencode 2>/dev/null || true
 

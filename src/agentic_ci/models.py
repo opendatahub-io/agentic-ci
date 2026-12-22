@@ -4,7 +4,7 @@ Every harness reads its default model, its default reasoning effort, its
 ``low``/``medium``/``high`` routing tiers, the reasoning-effort values its
 CLI accepts, and the effort used for the difficulty classifier from
 :data:`MODEL_REGISTRY`. The harness
-classes only know how to turn an effort value into a CLI flag. To move a
+classes only know how to turn an effort value into CLI args. To move a
 harness to a new model or effort set, edit its :class:`HarnessModels` entry
 here and the matching table in ``README.md``; nothing else needs to change.
 
@@ -21,7 +21,8 @@ class ModelTier:
     """One routing tier: a model id plus the default reasoning effort for it.
 
     ``effort`` is harness-specific (see :attr:`HarnessModels.efforts`).
-    ``None`` means "resolve normally": the effort env var, else the registry
+    ``None`` means "resolve normally": the effort the model id carries
+    (OpenCode ``model#variant``), else the effort env var, else the registry
     ``default_effort``. Only the literal override value ``none`` (via
     ``--effort`` or the env var) disables the effort flag.
     """
@@ -70,12 +71,13 @@ MODEL_REGISTRY: dict[str, HarnessModels] = {
         default_effort="high",
         classifier_effort="low",
     ),
-    # OpenCode: ``opencode run --variant`` selects a per-model variant
-    # (opencode provider/transform.ts, verified against v1.18.25). Claude 4.6
-    # ids on the anthropic and google-vertex providers get adaptive-thinking
-    # variants low/medium/high/max; older ids such as claude-sonnet-4-5 only
-    # get the thinking-budget variants high and max, so the default tiers
-    # use no variant or "high" on sonnet 4.5.
+    # OpenCode: 2.x takes the variant as part of the model id
+    # (``opencode run -m provider/model#variant``); 1.x had a separate
+    # ``--variant`` flag. Claude 4.6 ids on the anthropic and google-vertex
+    # providers get adaptive-thinking variants low/medium/high/max; older ids
+    # such as claude-sonnet-4-5 only get the thinking-budget variants high and
+    # max, so every tier resolves to "high" (the low tier leaves the effort
+    # to the harness default).
     "opencode": HarnessModels(
         default="google-vertex/claude-opus-4-6@default",
         tiers={

@@ -16,7 +16,7 @@ from agentic_ci.backends.openshell import (
     _token_keepalive,
 )
 from agentic_ci.backends.podman import PodmanBackend
-from agentic_ci.harness import ClaudeCodeHarness, CodexHarness, create_harness
+from agentic_ci.harness import ClaudeCodeHarness, CodexHarness, OpenCodeHarness, create_harness
 from agentic_ci.sandbox_profile import Resources, SandboxProfile, SetupStep, ValidateStep
 from agentic_ci.toolchains import ToolchainEnv
 
@@ -188,6 +188,26 @@ def test_local_exports_effort_to_agent(monkeypatch, tmp_path):
     assert child_env["AGENT_REASONING_EFFORT"] == "xhigh"
 
 
+def test_local_opencode_effort_folded_into_model(monkeypatch, tmp_path):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    backend = LocalBackend(workdir=str(tmp_path), harness=OpenCodeHarness())
+
+    with (
+        mock.patch("agentic_ci.backends.local.subprocess.Popen") as popen,
+        mock.patch.object(backend, "_process_stream", return_value=(0, False)),
+    ):
+        backend.run(
+            "prompt",
+            "google-vertex/claude-opus-4-6@default",
+            streaming=False,
+            effort="high",
+        )
+
+    cmd = popen.call_args.args[0]
+    assert cmd[cmd.index("-m") + 1] == "google-vertex/claude-opus-4-6@default#high"
+    assert "--variant" not in cmd
+
+
 def test_local_drops_host_effort_when_no_effort_is_in_effect(monkeypatch, tmp_path):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
     monkeypatch.setenv("AGENT_REASONING_EFFORT", "max")
@@ -307,6 +327,24 @@ def test_openshell_run_passes_effort_to_env_script(monkeypatch, tmp_path):
         assert backend.run("prompt", "claude-opus-4-6", effort="max") == 0
 
     assert write_env_script.call_args.kwargs["effort"] == "max"
+
+
+def test_openshell_opencode_effort_folded_into_model(monkeypatch, tmp_path):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    backend = OpenShellBackend(workdir=str(tmp_path), harness=OpenCodeHarness())
+
+    with (
+        mock.patch.object(backend, "_write_env_script"),
+        mock.patch.object(backend, "_agent_command", return_value=["agent"]) as agent_command,
+        mock.patch("agentic_ci.backends.openshell.sandbox.exec_cmd_streaming"),
+        mock.patch("agentic_ci.backends.openshell.sandbox.download"),
+        mock.patch.object(backend, "_process_stream", return_value=(0, True)),
+        mock.patch.object(backend, "_wait_for_otel_flush"),
+    ):
+        assert backend.run("prompt", "test-model", effort="high") == 0
+
+    agent_args = agent_command.call_args.args[1]
+    assert agent_args[agent_args.index("-m") + 1] == "test-model#high"
 
 
 def test_podman_codex_openai_key_is_passed_without_secret_in_args(monkeypatch, tmp_path):
