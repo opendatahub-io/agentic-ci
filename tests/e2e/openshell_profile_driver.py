@@ -89,7 +89,13 @@ class _ScriptAgentHarness(CodexHarness):
         self._script = script
 
     def build_args(
-        self, prompt, model, extra_args=None, otel_endpoint=None, externally_sandboxed=False
+        self,
+        prompt,
+        model,
+        extra_args=None,
+        otel_endpoint=None,
+        externally_sandboxed=False,
+        effort=None,
     ):
         return [
             "bash",

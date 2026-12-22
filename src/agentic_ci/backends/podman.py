@@ -160,7 +160,9 @@ class PodmanBackend(Backend):
         effort_env = ["--env", f"{AGENT_EFFORT_ENV_VAR}={effort}"] if effort is not None else []
         skill_dir_env = self._skill_dir_env_args()
         otel_endpoint = f"http://127.0.0.1:{otel_port}" if otel_port else None
-        agent_args = self.harness.build_args(prompt, model, extra_args, otel_endpoint=otel_endpoint)
+        agent_args = self.harness.build_args(
+            prompt, model, extra_args, otel_endpoint=otel_endpoint, effort=effort
+        )
 
         try:
             proc = subprocess.Popen(

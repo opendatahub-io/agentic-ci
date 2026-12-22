@@ -633,7 +633,9 @@ class TestOpenCodeHarness:
         assert OpenCodeHarness().build_effort_args(None) == []
 
     def test_build_effort_args(self):
-        assert OpenCodeHarness().build_effort_args("max") == ["--variant", "max"]
+        # opencode 2.x has no separate effort flag; build_args folds the
+        # resolved effort into the model as ``model#variant``.
+        assert OpenCodeHarness().build_effort_args("max") == []
 
     def test_effort_env_var(self):
         assert OpenCodeHarness().effort_env_var() == "OPENCODE_REASONING_EFFORT"
@@ -660,10 +662,49 @@ class TestOpenCodeHarness:
     def test_build_classifier_args_has_no_turn_cap(self):
         assert OpenCodeHarness().build_classifier_args(7) == []
 
-    def test_effort_args_appended_after_prompt(self):
+    def test_effort_folded_into_model(self):
         harness = OpenCodeHarness()
-        args = harness.build_args("prompt", "model", extra_args=harness.build_effort_args("high"))
-        assert args[-2:] == ["--variant", "high"]
+        args = harness.build_args("prompt", "model", effort="high")
+        assert args[args.index("-m") + 1] == "model#high"
+        assert "--variant" not in args
+
+    def test_no_effort_leaves_model_unchanged(self):
+        harness = OpenCodeHarness()
+        args = harness.build_args("prompt", "model")
+        assert args[args.index("-m") + 1] == "model"
+
+    @pytest.mark.parametrize("effort", ["max", None])
+    def test_model_with_variant_is_left_unchanged(self, effort):
+        harness = OpenCodeHarness()
+        args = harness.build_args("prompt", "model#max", effort=effort)
+        assert args[args.index("-m") + 1] == "model#max"
+
+    def test_model_variant_conflicting_with_effort_raises(self):
+        with pytest.raises(ValueError, match="already sets effort 'max'"):
+            OpenCodeHarness().build_args("prompt", "model#max", effort="high")
+
+    def test_resolve_efforts_model_variant_is_the_effort(self):
+        harness = OpenCodeHarness()
+        env = {"OPENCODE_REASONING_EFFORT": "low"}
+        assert harness.resolve_efforts(env=env, model="model#max") == ("max", None)
+        assert harness.resolve_efforts("max", env=env, model="model#max") == ("max", None)
+
+    def test_resolve_efforts_model_without_variant_uses_precedence(self):
+        env = {"OPENCODE_REASONING_EFFORT": "low"}
+        assert OpenCodeHarness().resolve_efforts(env=env, model="model") == ("low", None)
+
+    @pytest.mark.parametrize("effort", ["low", "none"])
+    def test_resolve_efforts_model_variant_conflict_raises(self, effort):
+        with pytest.raises(ValueError, match="already sets effort 'max'"):
+            OpenCodeHarness().resolve_efforts(effort, env={}, model="model#max")
+
+    @pytest.mark.parametrize("variant", ["", "none", "max#low"])
+    def test_resolve_efforts_invalid_model_variant_fails_validation(self, variant):
+        harness = OpenCodeHarness()
+        effort, sub = harness.resolve_efforts(env={}, model=f"model#{variant}")
+        assert effort == variant
+        with pytest.raises(ValueError, match="Unsupported OpenCode effort"):
+            harness.build_effort_args(effort, sub)
 
     def test_build_env_script_lines_with_otel(self, monkeypatch):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")

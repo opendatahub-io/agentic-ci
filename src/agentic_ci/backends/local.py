@@ -78,7 +78,9 @@ class LocalBackend(Backend):
             env[AGENT_EFFORT_ENV_VAR] = effort
         self._set_skill_dir(env)
         otel_endpoint = f"http://127.0.0.1:{otel_port}" if otel_port else None
-        agent_args = self.harness.build_args(prompt, model, extra_args, otel_endpoint=otel_endpoint)
+        agent_args = self.harness.build_args(
+            prompt, model, extra_args, otel_endpoint=otel_endpoint, effort=effort
+        )
 
         proc = subprocess.Popen(
             agent_args,

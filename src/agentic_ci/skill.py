@@ -316,7 +316,7 @@ class _AgentSession:
 
     def _run_once(self, prompt, model, effort, extra_args, output_file):
         self.backend.output_file = output_file
-        main_effort, subagent_effort = self.harness.resolve_efforts(effort)
+        main_effort, subagent_effort = self.harness.resolve_efforts(effort, model=model)
         args = [
             *self.harness.build_effort_args(main_effort, subagent_effort),
             *(extra_args or []),
@@ -806,7 +806,10 @@ def run_routed_skill(
                     classifier_model=session.default_model,
                     classifier_effort=session.harness.classifier_effort(),
                     classifier_args=session.harness.build_classifier_args(classifier_max_turns),
-                    fallback=ModelTier(session.default_model, session.harness.resolve_efforts()[0]),
+                    fallback=ModelTier(
+                        session.default_model,
+                        session.harness.resolve_efforts(model=session.default_model)[0],
+                    ),
                     prompt_builder=classifier_prompt_builder,
                     max_attempts=classifier_max_attempts if cleared else 1,
                     trust_killed_attempts=cleared,

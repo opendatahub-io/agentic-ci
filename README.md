@@ -120,7 +120,7 @@ agentic-ci {setup,run,stop} [options]
 | `--workdir PATH` | `.` | Working directory to mount |
 | `--image IMAGE` | — | Container or sandbox base image |
 | `--model MODEL` | harness-dependent | Agent model (`run` only). Defaults to `claude-opus-4-6` for Claude Code, `google-vertex/claude-opus-4-6@default` for OpenCode, and `gpt-6-sol` for Codex |
-| `--effort EFFORT` | `high` | Reasoning effort (`run` only): `claude --effort`, `opencode --variant`, or `codex -c model_reasoning_effort=`. `none` passes no effort flag. Invalid values fail before the agent starts |
+| `--effort EFFORT` | `high` | Reasoning effort (`run` only): `claude --effort`, `opencode -m model#variant`, or `codex -c model_reasoning_effort=`. `none` passes no effort flag. Invalid values fail before the agent starts |
 | `--keep` | off | Keep the sandbox after the run completes (`run` only). The Podman container is kept stopped |
 | `--no-streaming` | off | Disable parsed stream output; agent output is printed raw (`run` only) |
 | `--no-otel` | off | Disable OTEL telemetry collection (`run` only) |
@@ -333,7 +333,7 @@ the local backend it is the operator's own Codex configuration.
 | `CLAUDE_REASONING_EFFORT` | `high` | Reasoning effort for Claude Code (`low`, `medium`, `high`, `xhigh`, `max`, or `none`; overridden by `--effort`) |
 | `CLAUDE_CONTAINER_IMAGE` | — | Default container image for Claude Code harness |
 | `OPENCODE_MODEL` | `google-vertex/claude-opus-4-6@default` | Default model for OpenCode harness (overridden by `--model`; also the classifier model for `run_routed_skill()`) |
-| `OPENCODE_REASONING_EFFORT` | `high` | OpenCode model variant (`low`, `medium`, `high`, `max`, or `none`; overridden by `--effort`). Variant names depend on the model |
+| `OPENCODE_REASONING_EFFORT` | `high` | OpenCode model variant (`low`, `medium`, `high`, `max`, or `none`; overridden by `--effort`), passed as `model#variant`. Variant names depend on the model |
 | `OPENCODE_CONTAINER_IMAGE` | — | Default container image for OpenCode harness |
 | `OPENAI_API_KEY` | — | OpenAI API key scoped to a non-interactive Codex run |
 | `CODEX_HOME` | `~/.codex` | Codex configuration, authentication, plugins, and skills directory |
@@ -372,11 +372,13 @@ from agentic_ci.backends import create_backend
 from agentic_ci.harness import create_harness
 
 harness = create_harness("claude-code")
+model = "claude-sonnet-4-6"
 
-# Reasoning effort: env var, else the registry default ("high"). Pass the CLI
-# flags and the value; the backend exports it to the agent as
+# Reasoning effort: env var, else the registry default ("high"). Pass the
+# model too: an OpenCode model id can carry the effort (model#variant). Pass
+# the CLI flags and the value; the backend exports it to the agent as
 # AGENT_REASONING_EFFORT.
-effort, subagent_effort = harness.resolve_efforts()
+effort, subagent_effort = harness.resolve_efforts(model=model)
 effort_args = harness.build_effort_args(effort, subagent_effort)
 
 # Podman backend
@@ -384,9 +386,7 @@ backend = create_backend(
     "podman", harness=harness, workdir="/path/to/repo", image="my-image:latest"
 )
 backend.setup()
-rc = backend.run(
-    prompt="Fix the bug", model="claude-sonnet-4-6", extra_args=effort_args, effort=effort
-)
+rc = backend.run(prompt="Fix the bug", model=model, extra_args=effort_args, effort=effort)
 backend.stop()
 
 # Local backend (no container)
@@ -394,7 +394,7 @@ backend = create_backend("local", harness=harness, workdir="/path/to/repo")
 backend.setup()
 rc = backend.run(
     prompt="Fix the bug",
-    model="claude-sonnet-4-6",
+    model=model,
     extra_args=[*effort_args, "--max-turns", "10"],
     effort=effort,
 )
@@ -532,9 +532,12 @@ harness env var (`CLAUDE_REASONING_EFFORT`, `OPENCODE_REASONING_EFFORT`,
 `CODEX_REASONING_EFFORT`), then the registry `default_effort`, which is
 `high` for all three harnesses. Codex sub-agents follow
 `CODEX_SUBAGENT_REASONING_EFFORT`, else the main effort. The value `none`
-passes no flag. Invalid values fail before the agent starts. The effective
-effort is printed at run start and recorded on the synthetic root span as
-`agent.reasoning_effort` (and `agent.subagent_reasoning_effort`).
+passes no flag. Invalid values fail before the agent starts. An OpenCode
+model id that carries its own variant (`--model provider/model#max`) sets the
+effort to that variant; a different `--effort` (or routing tier effort) is
+rejected before the agent starts. The effective effort is printed at run
+start and recorded on the synthetic root span as `agent.reasoning_effort`
+(and `agent.subagent_reasoning_effort`).
 
 Every backend exports the effective effort to the agent as
 `AGENT_REASONING_EFFORT`, next to `AGENT_MODEL`, so skills can read the model
@@ -569,7 +572,7 @@ harness default model (`CLAUDE_MODEL`, `OPENCODE_MODEL` or `CODEX_MODEL`,
 else the harness default) rates the task as `low`, `medium` or `high` and
 writes `_run/route.json`. The skill then runs on the matching tier, a
 `ModelTier(model, effort)` where `effort` maps to `claude --effort`,
-`opencode --variant` or `codex -c model_reasoning_effort=`.
+`opencode -m model#variant` or `codex -c model_reasoning_effort=`.
 
 ```python
 from agentic_ci.routing import ModelTier
@@ -591,7 +594,7 @@ Default tiers, defined once in `agentic_ci.models.MODEL_REGISTRY` together with 
 | Harness | `low` | `medium` | `high` |
 |---|---|---|---|
 | Claude Code | `claude-sonnet-5`, effort `medium` | `claude-sonnet-5`, effort `high` | `claude-opus-4-6`, effort `high` |
-| OpenCode | `google-vertex/claude-sonnet-4-5@20250929`, no variant | `google-vertex/claude-sonnet-4-5@20250929`, variant `high` | `google-vertex/claude-opus-4-6@default`, variant `high` |
+| OpenCode | `google-vertex/claude-sonnet-4-5@20250929`, effort `high` (default) | `google-vertex/claude-sonnet-4-5@20250929`, effort `high` | `google-vertex/claude-opus-4-6@default`, effort `high` |
 | Codex | `gpt-6-luna`, effort `xhigh` | `gpt-6-luna`, effort `xhigh` | `gpt-6-sol`, effort `high` |
 
 Behavior:
@@ -617,8 +620,8 @@ Behavior:
   run's `_run/claude-otel.jsonl` once per attempt, because each retry
   recreates that file. OTEL cost totals include the classifier.
 - `config.container_runner` must be unset; custom runners have no model surface.
-- A tier with `effort=None` runs at the harness default effort (`--effort`, the effort env var, or the registry `default_effort`, which is `high`), the same as an unrouted run.
-- OpenCode variant names depend on the model: Claude 4.6 ids accept `low`, `medium`, `high`, `max`; `claude-sonnet-4-5` accepts only `high` and `max`.
+- A tier with `effort=None` runs at the harness default effort (`--effort`, the effort env var, or the registry `default_effort`, which is `high`), the same as an unrouted run, unless its model id carries its own variant (OpenCode `model#variant`).
+- OpenCode variant names depend on the model: Claude 4.6 ids accept `low`, `medium`, `high`, `max`; `claude-sonnet-4-5` accepts only `high` and `max`. The variant is appended to the model as `model#variant` (opencode 2.x; 1.x used a separate `--variant` flag).
 
 ### Example: jira-autofix
 

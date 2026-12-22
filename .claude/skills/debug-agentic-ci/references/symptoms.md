@@ -66,9 +66,13 @@ Known failure patterns from this repo's history. Update this file when fixing bu
 - **Likely cause**: `--effort` or a `*_REASONING_EFFORT` env var holds a value outside the registry `efforts` set. Validation is deliberate: Codex accepts unknown values silently and then runs at the model default.
 - **Where to look**: `harness.py:build_effort_args()`, `models.py:MODEL_REGISTRY` (`efforts`)
 
+### Run fails before the agent starts with "model ... already sets effort"
+- **Likely cause**: An OpenCode model id carries a variant (`provider/model#max`, from `--model`, `OPENCODE_MODEL` or a routing tier) and `--effort` or the tier effort names a different one. The model's variant is the effort the run reports (log line, `AGENT_REASONING_EFFORT`, root span); it overrides `OPENCODE_REASONING_EFFORT` and the registry default, and a different explicit effort is rejected so the report never disagrees with the run.
+- **Where to look**: `harness.py:resolve_efforts()` and `OpenCodeHarness.model_effort()` / `build_args()`, `routing.py:resolve_model_tiers()`
+
 ### Routed run fails immediately with an unknown flag or variant
-- **Likely cause**: The tier's effort value is not accepted by the agent CLI in the runner image (Claude `--effort`, OpenCode `--variant`, Codex `-c model_reasoning_effort=`). Effort values are validated against a per-harness allow-list at config time, but the image's CLI version decides what actually works.
-- **Where to look**: `models.py:MODEL_REGISTRY` (`efforts`, tiers), `harness.py:effort_args()` flag shape, `SkillConfig.model_tiers`, runner image CLI version pins under `images/runner/`
+- **Likely cause**: The tier's effort value is not accepted by the agent CLI in the runner image (Claude `--effort`, OpenCode `-m model#variant`, Codex `-c model_reasoning_effort=`). Effort values are validated against a per-harness allow-list at config time, but the image's CLI version decides what actually works.
+- **Where to look**: `models.py:MODEL_REGISTRY` (`efforts`, tiers), `harness.py:effort_args()` and `build_args(effort=...)` (OpenCode 2.x takes the variant in the model), `SkillConfig.model_tiers`, runner image CLI version pins under `images/runner/`
 
 ### Codex uses fallback model metadata and every `spawn_agent` call fails
 - **Symptom**: The raw Codex stream (`agent-output.txt`, `_run/classifier-output.txt`, or `codex exec --json` stdout) has an `item.completed` item of type `error` reading ``Model metadata for `gpt-6-sol` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.``, and every `spawn_agent` call fails with ``Reasoning effort `high` is not supported for model `gpt-6-sol`. Supported reasoning efforts:`` followed by an empty list. Tool output is also capped at 10,000 bytes. The CI log shows none of this, because `CodexStreamProcessor` does not print `error` or `collab_tool_call` items.

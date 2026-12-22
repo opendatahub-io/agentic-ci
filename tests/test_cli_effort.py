@@ -84,3 +84,21 @@ def test_none_passes_no_effort_flag(tmp_path, capsys):
     assert backend.run_kwargs["extra_args"] == ["--max-turns", "3"]
     assert backend.run_kwargs["effort"] is None
     assert "Reasoning effort: none" in capsys.readouterr().out
+
+
+def test_opencode_model_variant_is_the_reported_effort(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("OPENCODE_REASONING_EFFORT", "low")
+    backend = RecordingBackend()
+    args = _args(tmp_path, model="provider/model#max")
+    assert _run(args, backend, create_harness("opencode")) == 0
+    assert backend.run_kwargs["model"] == "provider/model#max"
+    assert backend.run_kwargs["effort"] == "max"
+    assert "Reasoning effort: max" in capsys.readouterr().out
+
+
+def test_opencode_model_variant_conflict_fails_before_agent_starts(tmp_path, capsys):
+    backend = RecordingBackend()
+    args = _args(tmp_path, model="provider/model#max", effort="low")
+    assert _run(args, backend, create_harness("opencode")) == 1
+    assert "already sets effort 'max'" in capsys.readouterr().err
+    assert backend.run_kwargs is None

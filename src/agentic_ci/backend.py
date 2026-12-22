@@ -172,8 +172,10 @@ class Backend(ABC):
 
         *effort* is the resolved reasoning effort (``None`` when no effort
         flag is passed). It is exported to the agent as
-        ``AGENT_REASONING_EFFORT`` next to ``AGENT_MODEL``; the matching CLI
-        flags come from the caller through *extra_args*.
+        ``AGENT_REASONING_EFFORT`` next to ``AGENT_MODEL``. Callers pass the
+        matching CLI flags through *extra_args*; backends also pass *effort*
+        to ``build_args(effort=...)`` for harnesses whose CLI takes it inside
+        another argument (OpenCode 2.x ``model#variant``).
         """
 
     def _process_stream(self, proc, streaming):
