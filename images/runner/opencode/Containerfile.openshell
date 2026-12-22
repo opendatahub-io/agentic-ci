@@ -13,7 +13,7 @@
 # x86_64 only.
 
 ARG OPENCODE_BASE_IMAGE=quay.io/aipcc/base-images/agentic/opencode:1.19.0@sha256:e19128aeaaa038e029ff44fb4d43705344023de04ef65c36402c14c9dc5e5b1e
-FROM registry.access.redhat.com/hi/nodejs:26-builder@sha256:5e5dc3b42afe3cb29d23bfab5aaeb7b5e690fcae34989565b09e219586484678 AS builder
+FROM registry.access.redhat.com/hi/nodejs:26-builder@sha256:d22df571ec3851d7d811b6595132ed824147b7b87b8f29230300a3a2cb49ccab AS builder
 
 # Setup shim (images/runner/shared/agentic-ci-sandbox-setup.c), compiled
 # statically on the same pinned builder. Only the binary reaches the final
@@ -32,8 +32,8 @@ RUN mkdir -p /out \
 
 FROM ${OPENCODE_BASE_IMAGE}
 
-ARG UV_VERSION=0.13.12
-ARG UV_SHA256=0161ae6528adaf5e9d4520bdbe8d55f88de35a3ee6e1ec2db6da9b0358e859f1
+ARG UV_VERSION=0.13.15
+ARG UV_SHA256=9312d81a64fc84137f4dadcd7159dbe5d646abb5d1d409a7f3c5a3ba2f6eed3b
 
 ARG SHELLCHECK_VERSION=0.12.0
 ARG SHELLCHECK_SHA256=28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
@@ -44,8 +44,8 @@ ARG SHFMT_SHA256=f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e4
 ARG GH_VERSION=2.107.0
 ARG GH_SHA256=3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270
 
-ARG GLAB_VERSION=1.136.0
-ARG GLAB_SHA256=e2fbfd86f1fd4387e43b65390cc4afaaae4b4c35c774c79c12fb1f5cf149d235
+ARG GLAB_VERSION=1.139.0
+ARG GLAB_SHA256=29450bcad663009f2d8ba8cd22ecf0898ab57b78e73ec4761bdf3d957665c0ba
 
 USER root
 
