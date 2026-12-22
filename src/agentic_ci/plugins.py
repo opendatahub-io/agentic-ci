@@ -73,12 +73,13 @@ _CODEX_ENTRY_PATH_KEYS = ("installedPath", "marketplaceName", "name", "version")
 # is hardcoded for that reason: add new names whenever a Claude Code release
 # ships another built-in plugin, or ``AGENT_ENABLED_PLUGINS`` leaves it
 # enabled. Seen so far: 2.1.316 ships agents-md and plugin-authoring,
-# 2.1.318 adds privacy and telemetry.
+# 2.1.318 adds privacy and telemetry, 2.1.333 adds verbs.
 CLAUDE_BUILTIN_PLUGINS = (
     "cc-plugin-agents-md",
     "cc-plugin-plugin-authoring",
     "cc-plugin-privacy",
     "cc-plugin-telemetry",
+    "cc-plugin-verbs",
 )
 _CLAUDE_BUILTIN_MARKETPLACE = "builtin"
 
