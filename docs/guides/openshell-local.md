@@ -90,6 +90,19 @@ podman cp "$id:/usr/local/bin/openshell-gateway" ~/.local/bin/
 podman rm "$id"
 ```
 
+The gateway starts the podman compute driver as a separate program and
+does not start without it. Copy `openshell-driver-podman` out of the
+agentic-ci CI image for your release, into a directory the gateway
+searches:
+
+```bash
+mkdir -p ~/.local/libexec/openshell
+
+id=$(podman create quay.io/aipcc/agentic-ci/openshell:$AGENTIC_CI_VERSION)
+podman cp "$id:/usr/libexec/openshell/openshell-driver-podman" ~/.local/libexec/openshell/
+podman rm "$id"
+```
+
 Check that these are the binaries your shell runs. An older `openshell`
 earlier on `PATH` (a distro package, for example) would be used silently
 and fail later with unknown flags:
