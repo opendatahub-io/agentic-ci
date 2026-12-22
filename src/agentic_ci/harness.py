@@ -150,12 +150,16 @@ class Harness(ABC):
         extra_args: list[str] | None = None,
         otel_endpoint: str | None = None,
         externally_sandboxed: bool = False,
+        effort: str | None = None,
     ) -> list[str]:
         """Build the CLI argument list to run inside the container.
 
         ``externally_sandboxed`` is True when the backend already isolates the
         agent (OpenShell), so a harness may drop its own approval prompts and
         inner sandbox. Harnesses that always bypass permissions ignore it.
+        ``effort`` is the resolved reasoning effort for harnesses whose CLI
+        takes it as part of another argument instead of a separate flag
+        (OpenCode 2.x: ``-m model#variant``); the others ignore it.
         """
 
     @abstractmethod
@@ -231,13 +235,27 @@ class Harness(ABC):
         """Env var name for the sub-agent effort override (``None`` = no separate knob)."""
         return None
 
+    def model_effort(self, model: str | None) -> str | None:
+        """Return the reasoning effort *model* carries itself, or ``None``.
+
+        Only a harness whose model id can hold the effort overrides this
+        (OpenCode 2.x: ``provider/model#variant``).
+        """
+        return None
+
     def resolve_efforts(
-        self, effort: str | None = None, env: Mapping[str, str] | None = None
+        self,
+        effort: str | None = None,
+        env: Mapping[str, str] | None = None,
+        model: str | None = None,
     ) -> tuple[str | None, str | None]:
         """Return the effective ``(effort, subagent_effort)`` for a run.
 
         Precedence for the main effort: explicit *effort* argument, then the
         :meth:`effort_env_var` value, then the registry ``default_effort``.
+        When *model* carries its own effort (:meth:`model_effort`), that value
+        is the main effort, because it is what the agent runs at; an explicit
+        *effort* that differs raises ``ValueError``.
         The sub-agent effort is the :meth:`subagent_effort_env_var` value,
         then the registry ``subagent_effort``, then the main effort; it is
         ``None`` for harnesses without a separate sub-agent knob. The literal
@@ -245,9 +263,21 @@ class Harness(ABC):
         :meth:`build_effort_args`.
         """
         config_env = env if env is not None else os.environ
-        main = effort or config_env.get(self.effort_env_var()) or self.models.default_effort
-        if main == EFFORT_NONE:
-            main = None
+        model_effort = self.model_effort(model)
+        main: str | None
+        if model_effort is None:
+            main = effort or config_env.get(self.effort_env_var()) or self.models.default_effort
+            if main == EFFORT_NONE:
+                main = None
+        elif effort and effort != model_effort:
+            raise ValueError(
+                f"{self.name} model {model!r} already sets effort {model_effort!r}, "
+                f"which conflicts with effort {effort!r}; drop one of them"
+            )
+        else:
+            # Kept as given, also ``none``: the model id reaches the CLI
+            # unchanged, so build_effort_args() must validate this exact value.
+            main = model_effort
         sub_var = self.subagent_effort_env_var()
         if sub_var is None:
             return main, None
@@ -261,10 +291,12 @@ class Harness(ABC):
     ) -> list[str]:
         """Return CLI args that set reasoning effort for this harness.
 
-        Returns ``[]`` when both values are ``None``. Raises ``ValueError``
-        for a value outside the registry's ``efforts`` set, so an invalid
-        override fails before the agent starts. The result is passed to
-        ``build_args()`` through ``extra_args``.
+        Returns ``[]`` when both values are ``None``, or when the harness takes
+        the effort inside another argument (OpenCode 2.x receives it through
+        ``build_args(effort=...)``). Raises ``ValueError`` for a value outside
+        the registry's ``efforts`` set, so an invalid override fails before
+        the agent starts. The result is passed to ``build_args()`` through
+        ``extra_args``.
         """
         for label, value in (("effort", effort), ("sub-agent effort", subagent_effort)):
             if value is not None and value not in self.models.efforts:
@@ -401,7 +433,13 @@ class ClaudeCodeHarness(Harness):
         return mode
 
     def build_args(
-        self, prompt, model, extra_args=None, otel_endpoint=None, externally_sandboxed=False
+        self,
+        prompt,
+        model,
+        extra_args=None,
+        otel_endpoint=None,
+        externally_sandboxed=False,
+        effort=None,
     ):
         args = [
             "claude",
@@ -644,8 +682,28 @@ class OpenCodeHarness(Harness):
         return "OpenCode"
 
     def build_args(
-        self, prompt, model, extra_args=None, otel_endpoint=None, externally_sandboxed=False
+        self,
+        prompt,
+        model,
+        extra_args=None,
+        otel_endpoint=None,
+        externally_sandboxed=False,
+        effort=None,
     ):
+        # opencode 2.x removed ``run --variant``: the variant is part of the
+        # model, ``provider/model#variant`` (1.x took it as a separate flag).
+        # A model that already carries a variant keeps it; resolve_efforts()
+        # reports that variant as the effort, so a different one here means
+        # the run would not match what the caller logs and exports.
+        variant = self.model_effort(model)
+        if variant is None:
+            if effort:
+                model = f"{model}#{effort}"
+        elif effort is not None and effort != variant:
+            raise ValueError(
+                f"OpenCode model {model!r} already sets effort {variant!r}, "
+                f"which conflicts with effort {effort!r}"
+            )
         args = [
             "opencode",
             "run",
@@ -807,8 +865,15 @@ class OpenCodeHarness(Harness):
     def effort_env_var(self):
         return "OPENCODE_REASONING_EFFORT"
 
+    def model_effort(self, model):
+        if not model or "#" not in model:
+            return None
+        return model.partition("#")[2]
+
     def effort_args(self, effort, subagent_effort):
-        return ["--variant", effort] if effort else []
+        # opencode 2.x has no separate effort flag; build_args() folds the
+        # resolved effort into the model as ``model#variant``.
+        return []
 
     @property
     def supports_otel(self) -> bool:
@@ -1069,7 +1134,13 @@ class CodexHarness(Harness):
         )
 
     def build_args(
-        self, prompt, model, extra_args=None, otel_endpoint=None, externally_sandboxed=False
+        self,
+        prompt,
+        model,
+        extra_args=None,
+        otel_endpoint=None,
+        externally_sandboxed=False,
+        effort=None,
     ):
         codex_args = [
             "exec",

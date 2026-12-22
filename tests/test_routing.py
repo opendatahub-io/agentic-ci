@@ -5,7 +5,7 @@ from unittest import mock
 
 import pytest
 
-from agentic_ci.harness import ClaudeCodeHarness
+from agentic_ci.harness import ClaudeCodeHarness, OpenCodeHarness
 from agentic_ci.routing import (
     DEFAULT_CLASSIFIER_MAX_TURNS,
     TIER_NAMES,
@@ -40,6 +40,9 @@ class StubHarness:
             raise ValueError(f"bad effort {effort}")
         return ["--effort", effort]
 
+    def resolve_efforts(self, effort=None, env=None, model=None):
+        return effort, None
+
 
 TIERS = StubHarness().default_model_tiers()
 FALLBACK = ModelTier("stub-default", None)
@@ -66,6 +69,19 @@ class TestResolveModelTiers:
     def test_invalid_effort_raises_before_run(self):
         with pytest.raises(ValueError, match="bad effort turbo"):
             resolve_model_tiers(StubHarness(), {"high": ModelTier("stub-big", "turbo")})
+
+    def test_effort_conflicting_with_model_variant_raises_before_run(self):
+        with pytest.raises(ValueError, match="already sets effort 'max'"):
+            resolve_model_tiers(OpenCodeHarness(), {"high": ModelTier("model#max", "high")})
+
+    @pytest.mark.parametrize("model", ["model#bogus", "model#"])
+    def test_invalid_model_variant_raises_before_run(self, model):
+        with pytest.raises(ValueError, match="Unsupported OpenCode effort"):
+            resolve_model_tiers(OpenCodeHarness(), {"high": ModelTier(model)})
+
+    def test_model_variant_without_tier_effort_is_accepted(self):
+        tiers = resolve_model_tiers(OpenCodeHarness(), {"high": ModelTier("model#max")})
+        assert tiers["high"] == ModelTier("model#max")
 
     def test_real_harness_defaults_validate(self):
         tiers = resolve_model_tiers(ClaudeCodeHarness(), {})

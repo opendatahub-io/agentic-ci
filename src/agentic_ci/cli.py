@@ -122,7 +122,9 @@ def cmd_run(args, backend, harness):
         model = harness.default_model()
 
     try:
-        effort, subagent_effort = harness.resolve_efforts(getattr(args, "effort", None))
+        effort, subagent_effort = harness.resolve_efforts(
+            getattr(args, "effort", None), model=model
+        )
         effort_args = harness.build_effort_args(effort, subagent_effort)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

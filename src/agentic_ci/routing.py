@@ -151,9 +151,10 @@ def resolve_model_tiers(
 ) -> dict[str, ModelTier]:
     """Overlay *overrides* on the harness default tier map and validate it.
 
-    Raises ``ValueError`` for an unknown tier name, an empty model id, or an
-    effort value the harness rejects, so configuration errors surface before
-    any container is started.
+    Raises ``ValueError`` for an unknown tier name, an empty model id, an
+    effort value the harness rejects (in the tier or in its model id), or an
+    effort that conflicts with the one the tier's model id carries, so
+    configuration errors surface before any container is started.
     """
     tiers = dict(harness.default_model_tiers())
     for name, tier in overrides.items():
@@ -168,6 +169,11 @@ def resolve_model_tiers(
             raise ValueError(f"Model tier {name!r} has an empty model id")
         # Validates the effort value for this harness; raises ValueError when invalid.
         harness.build_effort_args(tier.effort)
+        # The model id can carry an effort of its own: reject one that differs
+        # from the tier's, and validate the one the run will use. ``env={}``
+        # keeps this a check of the tier alone.
+        effort, _ = harness.resolve_efforts(tier.effort, env={}, model=tier.model)
+        harness.build_effort_args(effort)
     return tiers
 
 

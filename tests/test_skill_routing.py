@@ -38,6 +38,7 @@ class FakeSession:
     classifier_difficulties: list = []
     main_rcs: list = []
     write_verdict = True
+    default_model = "default-model"
     # None models a session whose OTEL collector failed to start, so the
     # previous attempt's telemetry log is still in place; a truthy object
     # models a running collector that recreated the log.
@@ -50,7 +51,6 @@ class FakeSession:
         self.harness = create_harness(kwargs.get("harness_name", "claude-code"))
         # The router clears the route file through the session's backend.
         self.backend = self
-        self.default_model = "default-model"
         self.trace_id = TRACE_ID
         self.span_id = SPAN_ID
         self.runs = []
@@ -222,6 +222,16 @@ class TestRunRoutedSkill:
         assert result.route.source == "fallback"
         assert result.route.tier is None
         assert result.route.effort == "high"
+
+    def test_fallback_uses_the_default_model_variant(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("OPENCODE_REASONING_EFFORT", raising=False)
+        monkeypatch.setattr(FakeSession, "default_model", "provider/model#max")
+        FakeSession.classifier_rc = 1
+        result = _run(_config(harness_name="opencode"), tmp_path)
+        main = _main_runs()[0]
+        assert main["model"] == "provider/model#max"
+        assert main["effort"] == "max"
+        assert result.route.effort == "max"
 
     def test_fallback_on_missing_route_file(self, tmp_path):
         FakeSession.difficulty = None
@@ -535,6 +545,25 @@ class TestAgentSession:
                 session.run("skill", model="b")
         assert backend.validated == [False, True]
         assert backend.validate_after_run is True
+
+    def test_opencode_model_variant_is_the_run_effort(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("OPENCODE_REASONING_EFFORT", "low")
+        backend = RecordingBackend()
+        harness = create_harness("opencode")
+        with (
+            mock.patch("agentic_ci.skill.create_backend", return_value=backend),
+            mock.patch("agentic_ci.skill.create_harness", return_value=harness),
+            mock.patch.object(
+                type(harness), "supports_otel", new_callable=mock.PropertyMock
+            ) as otel,
+        ):
+            otel.return_value = False
+            with _AgentSession(tmp_path, harness_name="opencode") as session:
+                session.run("p", model="provider/model#max")
+                assert session.last_effort == "max"
+                with pytest.raises(ValueError, match="already sets effort 'max'"):
+                    session.run("p", model="provider/model#max", effort="high")
+        assert backend.efforts == ["max"]
 
     def test_env_effort_override_and_root_span_attributes(self, tmp_path, monkeypatch):
         monkeypatch.setenv("CODEX_REASONING_EFFORT", "medium")
