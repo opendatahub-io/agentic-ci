@@ -753,6 +753,13 @@ pinned to the same version (`v0.1.6-rhaiv.4`) via `OPENSHELL_IMAGE_TAG` in
 | Supervisor (`openshell-supervisor`) | `quay.io/opendatahub/odh-openshell-supervisor` | pulled at runtime by the gateway's podman driver; runs in its own container beside each sandbox |
 | Sandbox runtime (`openshell-sandbox`) | `quay.io/opendatahub/odh-openshell-sandbox` | pulled at runtime by the gateway's podman driver; the static binary is mounted read-only into each workload container |
 
+The podman compute driver (`openshell-driver-podman`), which the gateway
+launches as a subprocess, is the exception. Since v0.1.13 the gateway image
+does not ship it, so `Containerfile.openshell` builds it from
+[ai-openshell/desktop](https://github.com/ai-openshell/desktop) at the
+commit in `OPENSHELL_DESKTOP_COMMIT`. This is a stopgap until a driver
+image is published. No tool bumps that pin.
+
 The supervisor/sandbox split landed upstream in
 [NVIDIA/OpenShell#2942](https://github.com/NVIDIA/OpenShell/pull/2942) and
 midstream in
@@ -776,7 +783,9 @@ as soon as `odh-openshell-cli` publishes it. Before merging such a PR,
 confirm that `odh-openshell-gateway`, `odh-openshell-supervisor` and
 `odh-openshell-sandbox` carry the same tag (for example with
 `scripts/bump-versions.py --check --tool openshell`, which reports the
-highest tag all four share).
+highest tag all four share). Also confirm that the driver at
+`OPENSHELL_DESKTOP_COMMIT` still matches the new tag: its `Cargo.lock`
+must pin an OpenShell revision that the tag contains.
 
 ## Supervisor and Sandbox Runtime Images
 

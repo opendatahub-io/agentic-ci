@@ -127,7 +127,10 @@ The supervisor runs in its own container and the sandbox runtime image
 supplies the `openshell-sandbox` binary mounted into each workload; both are
 selected through `OPENSHELL_SUPERVISOR_IMAGE` and
 `OPENSHELL_SANDBOX_RUNTIME_IMAGE`, rendered into `gateway.toml` by
-`backends/openshell/gateway.py`. The OpenShell CI image is UBI9, the
+`backends/openshell/gateway.py`. The podman compute driver
+(`openshell-driver-podman`) is not in those images since v0.1.13: the CI
+image builds it from `ai-openshell/desktop` at `OPENSHELL_DESKTOP_COMMIT`,
+a pin bumped by hand. The OpenShell CI image is UBI9, the
 OpenShell sandbox images are Hummingbird, and the podman-path images stay
 on UBI10.
 
